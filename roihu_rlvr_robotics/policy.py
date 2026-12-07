@@ -822,11 +822,16 @@ class VLLMLoRAPolicy:
         self._SamplingParams = vllm_mod.SamplingParams
         self._structured = {}
         if constrained_json:
-            from vllm.sampling_params import StructuredOutputsParams
-
             from .grader_v2 import ANSWER_SCHEMA
 
-            self._structured["structured_outputs"] = StructuredOutputsParams(json=ANSWER_SCHEMA)
+            try:
+                from vllm.sampling_params import StructuredOutputsParams
+
+                self._structured["structured_outputs"] = StructuredOutputsParams(json=ANSWER_SCHEMA)
+            except ImportError:
+                from vllm.sampling_params import GuidedDecodingParams
+
+                self._structured["guided_decoding"] = GuidedDecodingParams(json=ANSWER_SCHEMA)
         gpu_util = vllm_gpu_memory_utilization
         if gpu_util is None:
             gpu_util = 0.40 if attach_lora else 0.78
