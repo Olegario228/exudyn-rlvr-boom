@@ -515,8 +515,12 @@ def instantiate_ticket_for_tier(raw_ticket: dict, tier: str) -> dict:
 def render_prompt(ticket: dict) -> list[dict[str, str]]:
     """Render ONLY allowlisted public fields into chat messages (system + user).
 
-    NEVER includes `hidden_scenarios` or `reference_patch`.
+    NEVER includes `hidden_scenarios` or `reference_patch`. v2 tickets use `tasks_v2.render_prompt_v2`.
     """
+    if ticket.get("version") == 2:
+        from .tasks_v2 import render_prompt_v2
+
+        return render_prompt_v2(ticket)
     p = ticket["plant"]
     c = ticket["controller_consts"]
     env = ticket["operating_envelope"]
@@ -644,7 +648,13 @@ def load_split(manifest_dir: str | Path, split: str, tier: str) -> list[dict]:
     with open(path, encoding="utf-8") as f:
         for line in f:
             if line.strip():
-                out.append(instantiate_ticket_for_tier(json.loads(line), tier))
+                raw = json.loads(line)
+                if raw.get("version") == 2:
+                    from .tasks_v2 import instantiate_v2
+
+                    out.append(instantiate_v2(raw, tier))
+                else:
+                    out.append(instantiate_ticket_for_tier(raw, tier))
     return out
 
 

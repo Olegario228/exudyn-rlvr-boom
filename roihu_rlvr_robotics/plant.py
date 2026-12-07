@@ -28,7 +28,7 @@ Solver & controller clocks:
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Optional
 
 import exudyn as ex
@@ -74,6 +74,12 @@ class PlantParams:
     theta_max: float = 1.45     # rad (upper joint stop)
     omega_max: float = 3.2      # rad/s (speed safety limit)
     cmd_limit_mult: float = 10.0  # |u_cmd| > cmd_limit_mult * tau_max => absurd_command
+    # --- v2 plant-side defects (all default to a healthy plant; v1 tickets never set them) ---
+    sensor_bias: float = 0.0      # rad (added to the angle reading)
+    sensor_scale: float = 1.0     # reading = scale * theta (180/pi => the sensor reports degrees)
+    actuator_gain: float = 1.0    # physical torque = sign * gain * applied command
+    actuator_sign: float = 1.0    # -1 => reversed motor polarity
+    unclamped_drive: bool = False  # True => the drive has no magnitude saturation (only the slew limit)
 
     def composite_body(self, payload: float) -> tuple[float, float, float, float]:
         """Return (m_tot, x_cm, j_pivot, j_com) using parallel-axis relations."""
@@ -97,7 +103,46 @@ class PlantParams:
         return self.gravity_moment(self.m_payload_nom)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        # Healthy-plant defaults are omitted so v1 manifests stay byte-identical.
+        for k, v in _V2_PLANT_DEFAULTS.items():
+            if d.get(k) == v:
+                d.pop(k, None)
+        return d
+
+    def with_limit_scale(self, scale: float) -> "PlantParams":
+        """Copy with the hard limits tightened by `scale` (1.0 = unchanged, 0.9 = 10% tighter).
+
+        omega_max is multiplied by `scale`; each angle stop moves inward by (1 - scale) of the angle
+        range, so a pass at scale s guarantees a normalized margin of at least (1 - s) at the real limits.
+        """
+        if scale >= 1.0:
+            return self
+        shrink = (1.0 - scale) * (self.theta_max - self.theta_min)
+        return replace(
+            self,
+            theta_min=self.theta_min + shrink,
+            theta_max=self.theta_max - shrink,
+            omega_max=self.omega_max * scale,
+        )
+
+    def safety_margin(self, min_theta: float, max_theta: float, max_abs_omega: float) -> float:
+        """Smallest normalized distance to the hard limits (negative once a limit is crossed)."""
+        rng = self.theta_max - self.theta_min
+        return min(
+            (self.omega_max - max_abs_omega) / self.omega_max,
+            (self.theta_max - max_theta) / rng,
+            (min_theta - self.theta_min) / rng,
+        )
+
+
+_V2_PLANT_DEFAULTS = {
+    "sensor_bias": 0.0,
+    "sensor_scale": 1.0,
+    "actuator_gain": 1.0,
+    "actuator_sign": 1.0,
+    "unclamped_drive": False,
+}
 
 
 @dataclass(frozen=True)
@@ -135,12 +180,22 @@ def static_hold_torque(
 
 def apply_actuator_limits(u_cmd: float, u_prev: float, plant: PlantParams) -> float:
     """Apply actuator magnitude and slew-rate limits to produce applied motor torque."""
-    u_mag = max(-plant.tau_max, min(plant.tau_max, u_cmd))
+    u_mag = u_cmd if plant.unclamped_drive else max(-plant.tau_max, min(plant.tau_max, u_cmd))
     max_du = plant.slew_max * plant.dt_ctrl
     lo = u_prev - max_du
     hi = u_prev + max_du
     u_slew = max(lo, min(hi, u_mag))
-    return max(-plant.tau_max, min(plant.tau_max, u_slew))
+    return u_slew if plant.unclamped_drive else max(-plant.tau_max, min(plant.tau_max, u_slew))
+
+
+def sensor_reading(theta_true: float, noise: float, plant: PlantParams) -> float:
+    """Angle reading seen by the controller: scale * (theta + noise) + bias (healthy: theta + noise)."""
+    return plant.sensor_scale * (theta_true + noise) + plant.sensor_bias
+
+
+def physical_torque(u_applied: float, plant: PlantParams) -> float:
+    """Torque that actually reaches the joint (healthy plant: equal to the applied command)."""
+    return plant.actuator_sign * plant.actuator_gain * u_applied
 
 
 def check_state_limits(theta: float, omega: float, plant: PlantParams) -> Optional[str]:
@@ -220,6 +275,7 @@ class EpisodeMetrics:
     min_theta: float
     max_theta: float
     max_abs_omega: float
+    margin: float = 0.0
     solver: str = "exudyn"
     exudyn_version: str = ""
     dt_phys: float = 0.0
@@ -311,6 +367,7 @@ def _finalize_metrics(
         min_theta=float(min_theta),
         max_theta=float(max_theta),
         max_abs_omega=float(max_abs_omega),
+        margin=float(plant.safety_margin(min_theta, max_theta, max_abs_omega)),
         solver=solver,
         exudyn_version=exudyn_version() if solver == "exudyn" else "",
         dt_phys=dt_phys,
@@ -355,6 +412,7 @@ def simulate_scenario(
         "completed_ticks": 0,
         "u_cmd": 0.0,
         "u_applied": 0.0,
+        "u_phys": 0.0,
         "u_prev": 0.0,
         "sat_ticks": 0,
         "du_sum": 0.0,
@@ -406,7 +464,7 @@ def simulate_scenario(
 
         # Side-effect-free actuator torque about +z.
         def torque_uf(_mbs, _t, _load):
-            return state["u_applied"]
+            return state["u_phys"]
 
         mbs.AddLoad(LoadCoordinate(markerNumber=m_boom_angle, load=0.0, loadUserFunction=torque_uf))
 
@@ -450,10 +508,12 @@ def simulate_scenario(
 
         def _run_control_tick(tick: int, theta_cur: float, omega_cur: float) -> bool:
             t_now = tick * plant.dt_ctrl
+            theta_meas = sensor_reading(theta_cur, float(theta_noise[tick]), plant)
             obs = {
                 "t": t_now,
                 "dt": plant.dt_ctrl,
-                "theta": theta_cur + float(theta_noise[tick]),
+                "theta": theta_meas,
+                "theta_raw": theta_meas,
                 "omega": omega_cur + float(omega_noise[tick]),
                 "target": target_at(t_now, sc),
                 "tau_max": plant.tau_max,
@@ -476,11 +536,15 @@ def simulate_scenario(
                 return False
 
             u_app = apply_actuator_limits(u_cmd, state["u_prev"], plant)
+            if plant.unclamped_drive and abs(u_app) > plant.tau_max * 1.0001:
+                state["violation"] = "over_torque"  # drive rating exceeded (no saturation in the drive)
+                return False
             if abs(u_app) >= 0.98 * plant.tau_max:
                 state["sat_ticks"] += 1
             state["du_sum"] += abs(u_app - state["u_prev"])
             state["u_cmd"] = u_cmd
             state["u_applied"] = u_app
+            state["u_phys"] = physical_torque(u_app, plant)
             state["u_prev"] = u_app
             return True
 
@@ -595,10 +659,12 @@ def simulate_scenario_oracle(
 
     for tick in range(n_ticks):
         t_now = tick * plant.dt_ctrl
+        theta_meas = sensor_reading(theta, float(theta_noise[tick]), plant)
         obs = {
             "t": t_now,
             "dt": plant.dt_ctrl,
-            "theta": theta + float(theta_noise[tick]),
+            "theta": theta_meas,
+            "theta_raw": theta_meas,
             "omega": omega + float(omega_noise[tick]),
             "target": target_at(t_now, sc),
             "tau_max": plant.tau_max,
@@ -621,6 +687,9 @@ def simulate_scenario_oracle(
             break
 
         u_applied = apply_actuator_limits(u_cmd, u_prev, plant)
+        if plant.unclamped_drive and abs(u_applied) > plant.tau_max * 1.0001:
+            violation = "over_torque"
+            break
         if abs(u_applied) >= 0.98 * plant.tau_max:
             sat_ticks += 1
         du_sum += abs(u_applied - u_prev)
@@ -629,7 +698,7 @@ def simulate_scenario_oracle(
         for sub in range(n_sub):
             t_sub = t_now + sub * dt_phys
             f_tip = tip_force_at(t_sub, sc)
-            net_moment = u_applied - plant.b_visc * omega - (g_mom + f_tip * plant.l_tip) * math.cos(theta)
+            net_moment = physical_torque(u_applied, plant) - plant.b_visc * omega - (g_mom + f_tip * plant.l_tip) * math.cos(theta)
             alpha = net_moment / j_piv
             omega = omega + alpha * dt_phys
             theta = theta + omega * dt_phys

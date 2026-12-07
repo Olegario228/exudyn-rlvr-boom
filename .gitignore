@@ -5,6 +5,8 @@ __pycache__/
 logs/
 runs/
 roihu_results/
+roihu_rlvr_robotics/manifests_v2/
+**/private_test*.jsonl
 *.egg-info/
 dist/
 build/

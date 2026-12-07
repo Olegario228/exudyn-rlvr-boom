@@ -24,6 +24,12 @@ from typing import Any, Callable, Optional
 from .plant import EpisodeMetrics, ExudynSolverError, PlantParams, ScenarioSpec, exudyn_version, simulate_scenario
 
 GRADER_VERSION = "roihu-exudyn-boom-grader-v1.0"
+GRADER_VERSION_V2 = "roihu-exudyn-boom-grader-v2.0"
+
+
+def grader_version_for(ticket: dict) -> str:
+    """Grader version string matching the ticket schema (v1 tickets keep the v1 grader semantics)."""
+    return GRADER_VERSION_V2 if ticket.get("version") == 2 else GRADER_VERSION
 
 MAX_RAW_BYTES = 4096
 MAX_EXPR_CHARS = 320
@@ -95,7 +101,7 @@ class BoundedExpr:
             raise PatchParseError("expr_error", f"expression empty or exceeds {MAX_EXPR_CHARS} chars")
         try:
             tree = ast.parse(src, mode="eval")
-        except (SyntaxError, RecursionError, MemoryError) as exc:
+        except (SyntaxError, UnicodeError, RecursionError, MemoryError) as exc:
             raise PatchParseError("expr_error", f"syntax error: {type(exc).__name__}") from exc
 
         node_count = 0
@@ -276,24 +282,37 @@ def build_controller_callable(
     patch_map: dict[str, str],
     controller_consts: dict[str, float],
     required_patch_keys: list[str],
+    *,
+    partial_patch: bool = False,
 ) -> Callable[[dict], float]:
     """Validate & compile all controller lines with the candidate's patch applied."""
     req_set = set(required_patch_keys)
     got_set = set(patch_map.keys())
-    if got_set != req_set:
+    # v2 tickets list `err` as an ordinary controller line and let a patch cover any subset of the
+    # patchable lines (`partial_patch=True`); v1 tickets require exactly the marked keys.
+    v2_template = any(name == "err" for name, _ in controller_lines)
+    if partial_patch:
+        extra = sorted(got_set - req_set)
+        if extra:
+            raise PatchParseError("schema_error", f"unknown patch keys {extra}")
+    elif got_set != req_set:
         missing = sorted(req_set - got_set)
         extra = sorted(got_set - req_set)
         raise PatchParseError("schema_error", f"patch keys mismatch (missing={missing}, extra={extra})")
 
     base_vars = {
-        "t", "dt", "theta", "omega", "target", "err", "i_state", "u_prev",
+        "t", "dt", "omega", "target", "i_state", "u_prev",
         "tau_max", "slew_max", "g_nom", "m_nom", "l_tip", "b_visc",
     } | set(controller_consts.keys())
+    if v2_template:
+        base_vars |= {"theta_raw"}
+    else:
+        base_vars |= {"theta", "err"}
 
     compiled: list[tuple[str, BoundedExpr]] = []
     defined = set(base_vars)
     for var_name, default_expr in controller_lines:
-        expr_src = patch_map[var_name] if var_name in req_set else default_expr
+        expr_src = patch_map[var_name] if var_name in got_set else default_expr
         compiled.append((var_name, BoundedExpr(expr_src, frozenset(defined))))
         defined.add(var_name)
 
@@ -311,10 +330,8 @@ def build_controller_callable(
             env: dict[str, float] = {
                 "t": float(obs["t"]),
                 "dt": float(obs["dt"]),
-                "theta": float(obs["theta"]),
                 "omega": float(obs["omega"]),
                 "target": float(obs["target"]),
-                "err": float(obs["target"]) - float(obs["theta"]),
                 "i_state": i_state,
                 "u_prev": u_prev,
                 "tau_max": float(obs["tau_max"]),
@@ -324,9 +341,15 @@ def build_controller_callable(
                 "l_tip": float(obs["l_tip"]),
                 "b_visc": float(obs["b_visc"]),
             }
+            if v2_template:
+                env["theta_raw"] = float(obs.get("theta_raw", obs["theta"]))
+            else:
+                env["theta"] = float(obs["theta"])
+                env["err"] = float(obs["target"]) - float(obs["theta"])
             env.update(consts_copy)
             for var_name, expr in compiled:
                 env[var_name] = expr.eval(env)
+            controller_fn.last_env = env  # telemetry hook (diagnostic features read u_ff, i_next, ...)
             if "i_next" in env:
                 i_state = env["i_next"]
             u_cmd = env["u_cmd"]
@@ -352,6 +375,7 @@ class GradeResult:
     episodes: list[dict]
     traces: Optional[dict[str, dict]] = None
     error: Optional[str] = None
+    components: Optional[dict] = None   # v2 reward components (r_patch, r_diag, r_margin, margin, ...)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -361,7 +385,7 @@ def grader_code_hash() -> str:
     """Short SHA256 digest of plant.py + grader.py for provenance in JSONL logs."""
     h = hashlib.sha256()
     here = os.path.dirname(os.path.abspath(__file__))
-    for fname in ("plant.py", "grader.py"):
+    for fname in ("plant.py", "grader.py", "grader_v2.py", "faults.py"):
         with open(os.path.join(here, fname), "rb") as f:
             h.update(f.read())
     return h.hexdigest()[:16]
@@ -375,7 +399,20 @@ def grade_ticket_completion(
     record_traces: bool = False,
     n_substeps_override: Optional[int] = None,
 ) -> GradeResult:
-    """Grade one model completion against a ticket's frozen hidden scenarios."""
+    """Grade one model completion against a ticket's frozen hidden scenarios.
+
+    v2 tickets (`ticket["version"] == 2`) are routed to `grader_v2` (diagnosis + partial patch + margin).
+    """
+    if ticket.get("version") == 2:
+        from .grader_v2 import grade_v2_completion
+
+        return grade_v2_completion(
+            raw_completion,
+            ticket,
+            termination=termination,
+            record_traces=record_traces,
+            n_substeps_override=n_substeps_override,
+        )
     t0 = time.monotonic()
     if termination == "length":
         return GradeResult(

@@ -21,6 +21,13 @@ from typing import Any, Optional
 import numpy as np
 
 
+# "attn" reproduces v1; "all" adds the MLP projections (v2 default, more capacity at the same cost).
+LORA_TARGET_SETS = {
+    "attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
+    "all": ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+}
+
+
 @dataclass
 class SampledCompletion:
     text: str
@@ -41,7 +48,9 @@ class MockPolicy:
         schema_err_prob: float = 0.05,
         step_gain: float = 0.08,
         mode: str = "mixed",
+        bin_pass_probs: Optional[dict] = None,
     ):
+        self.bin_pass_probs = bin_pass_probs  # optional per-fault-bin base pass probability (v2 tickets)
         self.pass_prob = float(pass_prob)
         self.truncate_prob = float(truncate_prob)
         self.schema_err_prob = float(schema_err_prob)
@@ -70,6 +79,8 @@ class MockPolicy:
     ) -> list[SampledCompletion]:
         rng = random.Random(seed)
         p_pass = self.effective_pass_prob()
+        if ticket.get("version") == 2:
+            return self._generate_group_v2(ticket, rng, p_pass, group_size, max_new_tokens, return_sampler_logps)
         ref_patch = ticket["reference_patch"]
         faulty_patch = {k: expr for k, expr in ticket["controller_lines"] if k in set(ticket["patch_keys"])}
         out: list[SampledCompletion] = []
@@ -105,6 +116,58 @@ class MockPolicy:
                 )
             )
         return out
+
+    def _generate_group_v2(self, ticket, rng, p_pass, group_size, max_new_tokens, return_sampler_logps):
+        """v2 answers: {"diagnosis": [...], "patch": {...}}. Failures mix wrong labels, label-only answers
+        and malformed text so rewards inside a group differ (diagnosis credit, partial patches)."""
+        from .faults import LABELS, bin_of
+
+        if self.bin_pass_probs is not None:
+            first = ticket["fault_labels"][0]
+            p_pass = min(0.95, max(0.0, self.bin_pass_probs.get(bin_of(first), self.pass_prob) + self.updates * self.step_gain))
+        truth = list(ticket["fault_labels"])
+        good = json.dumps({"diagnosis": truth, "patch": ticket["reference_patch"]})
+        out: list[SampledCompletion] = []
+        for _ in range(group_size):
+            r = rng.random()
+            term = "stop"
+            if r < self.truncate_prob:
+                text, term = good[: max(8, len(good) // 2)], "length"
+            elif r < self.truncate_prob + self.schema_err_prob:
+                text = "Not valid JSON at all"
+            elif rng.random() < p_pass:
+                text = good
+            else:
+                kind = rng.random()
+                wrong = [x for x in LABELS if x not in truth]
+                if kind < 0.4:
+                    text = json.dumps({"diagnosis": truth, "patch": {}})            # right label, no repair
+                elif kind < 0.7:
+                    text = json.dumps({"diagnosis": [wrong[rng.randrange(len(wrong))]], "patch": {}})
+                else:
+                    text = json.dumps({"diagnosis": [wrong[rng.randrange(len(wrong))]],
+                                       "patch": {"u_ff": "0.0"}})
+            tok_ids = [100 + (ord(ch) % 50) for ch in text[:max_new_tokens]] + ([2] if term == "stop" else [])
+            out.append(SampledCompletion(
+                text=text, termination=term, prompt_ids=[1, 2, 3], completion_ids=tok_ids,
+                sampler_token_logps=[-0.5] * len(tok_ids) if return_sampler_logps else None,
+            ))
+        return out
+
+    def ppo_update_step(
+        self,
+        completions: list[SampledCompletion],
+        advantages: list[float],
+        *,
+        epochs: int = 2,
+        **_kw: Any,
+    ) -> dict[str, float]:
+        self.updates += 1
+        return {
+            "loss": float(-np.mean(advantages)) if advantages else 0.0,
+            "mean_kl": 0.0, "grad_norm": 1.0, "entropy": 1.0, "clip_frac": 0.0, "ratio_dev_epoch0": 0.0,
+            "epochs": int(epochs), "n_tokens": int(sum(len(c.completion_ids) for c in completions)),
+        }
 
     def grpo_update_step(
         self,
@@ -188,6 +251,7 @@ class HFLoRAPolicy:
         attn_implementation: str = "sdpa",
         attach_lora: bool = True,
         local_files_only: bool = True,
+        lora_targets: str = "attn",
     ):
         import torch
         from peft import LoraConfig, PeftModel, get_peft_model
@@ -246,7 +310,7 @@ class HFLoRAPolicy:
                 lora_dropout=float(lora_dropout),
                 bias="none",
                 task_type="CAUSAL_LM",
-                target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+                target_modules=list(LORA_TARGET_SETS[lora_targets]),
             )
             self.model = get_peft_model(base_model, lora_cfg)
             self.has_lora = True
@@ -304,8 +368,8 @@ class HFLoRAPolicy:
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "max_new_tokens": int(max_new_tokens),
-            "do_sample": True,
-            "temperature": float(temperature),
+            "do_sample": temperature > 0.0,
+            "temperature": float(temperature) if temperature > 0.0 else 1.0,
             "top_p": 1.0,
             "top_k": 0,
             "repetition_penalty": 1.0,
@@ -356,6 +420,7 @@ class HFLoRAPolicy:
         disable_adapter: bool = False,
         temperature: float = 1.0,
         return_tensors: bool = False,
+        return_entropy: bool = False,
     ) -> Any:
         """Teacher-force exact raw (prompt_ids + completion_ids) with left-padding and fp32 log-softmax.
 
@@ -425,6 +490,10 @@ class HFLoRAPolicy:
             lengths = comp_mask.sum(dim=-1).clamp(min=1).float()
             sum_logps = masked.sum(dim=-1)
             mean_logps = sum_logps / lengths
+            token_entropy = None
+            if return_entropy:
+                with torch.no_grad():
+                    token_entropy = -(log_probs_vocab.exp() * log_probs_vocab).sum(dim=-1)
 
         per_seq: list[list[float]] = []
         sel_det = selected.detach().cpu()
@@ -433,6 +502,8 @@ class HFLoRAPolicy:
             vals = sel_det[i][msk_det[i]].tolist()
             per_seq.append([float(v) for v in vals])
         if return_tensors:
+            if return_entropy:
+                return mean_logps, sum_logps, per_seq, selected, comp_mask, token_entropy
             return mean_logps, sum_logps, per_seq, selected, comp_mask
         return mean_logps, sum_logps, per_seq
 
@@ -546,6 +617,113 @@ class HFLoRAPolicy:
             "n_tokens": int(n_tokens),
         }
 
+    def ppo_update_step(
+        self,
+        completions: list[SampledCompletion],
+        advantages: list[float],
+        *,
+        epochs: int = 2,
+        eps_low: float = 0.2,
+        eps_high: float = 0.28,
+        token_level: bool = True,
+        kl_beta: float = 0.0,
+        microbatch_size: int = 4,
+        old_logps_source: str = "recompute",
+        temperature: float = 1.0,
+    ) -> dict[str, float]:
+        """Clipped-ratio policy-gradient update that reuses one graded batch for `epochs` optimizer steps.
+
+        Epoch 0 starts from the sampling policy, so its ratio is 1 (up to numerics) and nothing is clipped;
+        later epochs move away from it and the asymmetric clip (clip-higher) bounds the update.
+        `old_logps_source="recompute"` takes the denominator log-probs from a teacher-forced forward of the
+        current weights (exact ratio 1 at epoch 0, robust to vLLM/HF bf16 mismatch); `"sampler"` uses the
+        log-probs recorded while sampling and falls back to recompute when they are missing.
+        """
+        from .rl_math import ppo_loss_torch
+
+        torch = self.torch
+        if self.optimizer is None:
+            raise RuntimeError("HFLoRAPolicy has no trainable parameters (attach_lora=False)")
+        n_total = len(completions)
+        if n_total == 0:
+            return {"loss": 0.0, "mean_kl": 0.0, "grad_norm": 0.0, "n_tokens": 0, "entropy": 0.0, "clip_frac": 0.0,
+                    "ratio_dev_epoch0": 0.0, "epochs": 0}
+        mb = max(1, int(microbatch_size))
+        total_tokens = float(sum(len(c.completion_ids) for c in completions))
+        if total_tokens == 0:
+            raise ValueError("PPO batch contains no completion tokens")
+        adv_all = torch.tensor(advantages, dtype=torch.float32, device=self.device)
+
+        def padded_old(mb_comp, old_lists, like_mask):
+            out = torch.zeros(like_mask.shape, dtype=torch.float32, device=self.device)
+            for i, vals in enumerate(old_lists):
+                pos = like_mask[i].nonzero(as_tuple=True)[0]
+                out[i, pos] = torch.tensor(vals, dtype=torch.float32, device=self.device)
+            return out
+
+        # Denominator log-probs, fixed for the whole batch.
+        old_lists: list[list[float]] = []
+        sampler_gap = None
+        have_sampler = all(c.sampler_token_logps is not None and len(c.sampler_token_logps) == len(c.completion_ids)
+                           for c in completions)
+        if old_logps_source == "sampler" and have_sampler:
+            old_lists = [list(c.sampler_token_logps) for c in completions]
+        else:
+            for start in range(0, n_total, mb):
+                _, _, per_seq = self.score_completions(completions[start:start + mb], with_grad=False, temperature=temperature)
+                old_lists.extend(per_seq)
+            if have_sampler:
+                diffs = [abs(a - b) for c, o in zip(completions, old_lists) for a, b in zip(c.sampler_token_logps, o)]
+                sampler_gap = float(np.mean(diffs)) if diffs else 0.0
+
+        stats = {"loss": 0.0, "mean_kl": 0.0, "grad_norm": 0.0, "n_tokens": int(total_tokens), "entropy": 0.0,
+                 "clip_frac": 0.0, "ratio_dev_epoch0": 0.0, "epochs": int(epochs)}
+        if sampler_gap is not None:
+            stats["sampler_vs_forward_mean_abs_logp_diff"] = sampler_gap
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        for epoch in range(int(epochs)):
+            self.optimizer.zero_grad(set_to_none=True)
+            loss_val = kl_val = ent_num = clip_num = 0.0
+            ratio_dev = 0.0
+            for start in range(0, n_total, mb):
+                mb_comp = completions[start:start + mb]
+                out = self.score_completions(mb_comp, with_grad=True, temperature=temperature,
+                                             return_tensors=True, return_entropy=True)
+                _, _, _, cur_sel, comp_mask, tok_ent = out
+                old_t = padded_old(mb_comp, old_lists[start:start + mb], comp_mask)
+                kl_k3 = None
+                if kl_beta > 0.0 and self.has_lora:
+                    with torch.no_grad():
+                        _, _, _, ref_sel, _ = self.score_completions(
+                            mb_comp, with_grad=False, disable_adapter=True, temperature=temperature, return_tensors=True)
+                    log_q = (ref_sel.detach() - cur_sel).clamp(-20.0, 20.0)
+                    kl_k3 = torch.exp(log_q) - log_q - 1.0
+                loss, clip_n, dev = ppo_loss_torch(
+                    cur_sel, old_t, adv_all[start:start + mb], comp_mask, eps_low=eps_low, eps_high=eps_high,
+                    token_level=token_level, total_tokens=total_tokens, n_samples=n_total,
+                    kl_k3=kl_k3, kl_beta=kl_beta,
+                )
+                loss.backward()
+                loss_val += float(loss.detach().item())
+                clip_num += clip_n
+                ratio_dev = max(ratio_dev, dev)
+                m = comp_mask.float()
+                ent_num += float((tok_ent * m).sum().item())
+                if kl_k3 is not None:
+                    kl_val += float((kl_k3.detach() * m).sum().item())
+            gn = float(torch.nn.utils.clip_grad_norm_(trainable, self.max_grad_norm).item())
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+            self.updates += 1
+            if epoch == 0:
+                stats["ratio_dev_epoch0"] = ratio_dev
+                stats["entropy"] = ent_num / max(total_tokens, 1.0)
+            stats["loss"] = loss_val
+            stats["grad_norm"] = gn if math.isfinite(gn) else 0.0
+            stats["clip_frac"] = clip_num / max(total_tokens, 1.0)
+            stats["mean_kl"] = kl_val / max(total_tokens, 1.0)
+        return stats
+
     def save_adapter(self, out_dir: str | Path) -> None:
         p = Path(out_dir)
         p.mkdir(parents=True, exist_ok=True)
@@ -595,6 +773,8 @@ class VLLMLoRAPolicy:
         lora_sync_dir: Optional[str | Path] = None,
         _vllm_module: Any = None,
         _trainer_override: Any = None,
+        lora_targets: str = "attn",
+        constrained_json: bool = False,
     ):
         import os
         import tempfile
@@ -627,6 +807,7 @@ class VLLMLoRAPolicy:
                 attn_implementation=attn_implementation,
                 attach_lora=True,
                 local_files_only=local_files_only,
+                lora_targets=lora_targets,
             )
 
         if _vllm_module is not None:
@@ -639,6 +820,13 @@ class VLLMLoRAPolicy:
             self._LoRARequest = LoRARequest
 
         self._SamplingParams = vllm_mod.SamplingParams
+        self._structured = {}
+        if constrained_json:
+            from vllm.sampling_params import StructuredOutputsParams
+
+            from .grader_v2 import ANSWER_SCHEMA
+
+            self._structured["structured_outputs"] = StructuredOutputsParams(json=ANSWER_SCHEMA)
         gpu_util = vllm_gpu_memory_utilization
         if gpu_util is None:
             gpu_util = 0.40 if attach_lora else 0.78
@@ -655,7 +843,13 @@ class VLLMLoRAPolicy:
             "trust_remote_code": False,
         }
         if enable_lora:
-            llm_kwargs["max_lora_rank"] = max(16, int(lora_r))
+            rank = int(lora_r)
+            if adapter_path is not None:
+                from peft import PeftConfig
+
+                adapter_config = PeftConfig.from_pretrained(adapter_path)
+                rank = max(rank, adapter_config.r, *adapter_config.rank_pattern.values())
+            llm_kwargs["max_lora_rank"] = max(16, 1 << (rank - 1).bit_length())
 
         self.llm = vllm_mod.LLM(**llm_kwargs)
         self.tokenizer = self.trainer.tokenizer if self.trainer is not None else self.llm.get_tokenizer()
@@ -745,6 +939,7 @@ class VLLMLoRAPolicy:
             seed=int(seed),
             logprobs=1 if return_sampler_logps else None,
             skip_special_tokens=True,
+            **self._structured,
         )
         req_outputs = self.llm.generate(
             [{"prompt_token_ids": prompt_ids}],
@@ -778,6 +973,7 @@ class VLLMLoRAPolicy:
                 seed=int(s),
                 logprobs=1 if return_sampler_logps else None,
                 skip_special_tokens=True,
+                **self._structured,
             )
             for s in seeds
         ]
@@ -823,6 +1019,14 @@ class VLLMLoRAPolicy:
         )
         self.updates = self.trainer.updates
         self._sync_lora_to_vllm()
+        return stats
+
+    def ppo_update_step(self, completions: list[SampledCompletion], advantages: list[float], **kw: Any) -> dict[str, float]:
+        if self.trainer is None:
+            raise RuntimeError("VLLMLoRAPolicy has no trainer (attach_lora=False)")
+        stats = self.trainer.ppo_update_step(completions, advantages, **kw)
+        self.updates = self.trainer.updates
+        self._sync_lora_to_vllm()  # hot-swap the new adapter into vLLM once per batch
         return stats
 
     def save_adapter(self, out_dir: str | Path) -> None:

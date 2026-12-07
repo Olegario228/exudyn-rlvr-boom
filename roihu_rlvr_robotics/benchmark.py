@@ -12,6 +12,7 @@ Outputs `leaderboard.md`, `leaderboard.json`, and `leaderboard.svg`.
 from __future__ import annotations
 
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from .report import load_jsonl
-from .tasks import load_split
+from .tasks import load_split, manifest_sha256
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -52,6 +53,8 @@ def summarize_model_eval(
     *,
     ks: tuple[int, ...] = (1, 4, 8),
 ) -> dict[str, Any]:
+    if tickets_by_id and next(iter(tickets_by_id.values())).get("version") == 2:
+        return summarize_v2_eval(label, records, tickets_by_id, ks)
     graded = [r for r in records if r.get("status") == "graded" and r.get("ticket_id") in tickets_by_id]
     infra = [r for r in records if r.get("status") != "graded"]
 
@@ -111,6 +114,88 @@ def summarize_model_eval(
         "safe_settle_failures": n_phys_fail,
         "median_tokens": med_tokens,
     }
+
+
+def summarize_v2_eval(label: str, records: list[dict], tickets: dict[str, dict], ks: tuple[int, ...]) -> dict[str, Any]:
+    by_ticket: dict[str, list[dict]] = {tid: [] for tid in tickets}
+    for record in records:
+        if record.get("status") == "graded" and record["ticket_id"] in by_ticket:
+            by_ticket[record["ticket_id"]].append(record)
+
+    def rates(tids: list[str]) -> dict:
+        groups = [by_ticket[tid] for tid in tids if by_ticket[tid]]
+        counts = [(len(group), sum(bool(r["passed"]) for r in group)) for group in groups]
+        rows = [r for group in groups for r in group]
+        margins = [r["components"]["margin"] for r in rows if r["passed"] and r.get("components", {}).get("margin") is not None]
+        n = len(rows)
+        p_k = {
+            str(k): float(np.mean([pass_at_k(size, c, k) for size, c in counts]))
+            for k in ks if counts and len(counts) == len(tids) and min(size for size, _ in counts) >= k
+        }
+        return {
+            "n_tickets": len(tids), "n_tickets_graded": len(groups), "n_graded": n,
+            "n_passed": sum(c for _, c in counts),
+            "min_draws_per_ticket": min((len(by_ticket[tid]) for tid in tids), default=0),
+            "macro_pass_at_1": float(np.mean([c / size for size, c in counts])) if counts else None,
+            "macro_pass_at_k": p_k,
+            "macro_pass_power_4": (
+                float(np.mean([math.comb(c, 4) / math.comb(size, 4) for size, c in counts]))
+                if "4" in p_k else None
+            ),
+            "diagnosis_accuracy": sum(bool((r.get("components") or {}).get("diag_correct")) for r in rows) / n if n else None,
+            "hard_violation_rate": sum(bool(r["hard_violation"]) for r in rows) / n if n else None,
+            "format_error_rate": sum(not r["parse_ok"] for r in rows) / n if n else None,
+            "median_margin_of_passes": float(np.median(margins)) if margins else None,
+        }
+
+    families: dict[str, list[str]] = {}
+    strata: dict[str, list[str]] = {}
+    for tid, tk in tickets.items():
+        labels = sorted(tk["fault_labels"])
+        strata.setdefault("+".join(labels), []).append(tid)
+        for fault in labels:
+            families.setdefault(fault, []).append(tid)
+    overall = rates(list(tickets))
+    stratum_rates = {name: rates(tids) for name, tids in sorted(strata.items())}
+    means = [row["macro_pass_at_1"] for row in stratum_rates.values() if row["macro_pass_at_1"] is not None]
+    return {
+        "label": label,
+        **overall,
+        "n_infra_errors": sum(r.get("status") != "graded" and r.get("ticket_id") in tickets for r in records),
+        "macro_pass_at_1_by_fault_set": float(np.mean(means)) if means else None,
+        "macro_pass_at_1_by_fault_set_ci95": list(bootstrap_mean_ci(means)) if means else None,
+        "by_family": {name: rates(tids) for name, tids in sorted(families.items())},
+        "by_fault_set": stratum_rates,
+    }
+
+
+def _write_v2_leaderboard(out: Path, split: str, tier: str, rows: list[dict]) -> None:
+    def pct(number):
+        return "—" if number is None else f"{100 * number:.1f}%"
+
+    def summary_cells(row):
+        return [pct(row["macro_pass_at_1"]), pct(row["macro_pass_power_4"]), pct(row["diagnosis_accuracy"]),
+                pct(row["hard_violation_rate"]), pct(row["median_margin_of_passes"]), str(row["n_graded"])]
+
+    lines = [
+        f"# Exudyn boom controller repair v2 · {split} ({tier})", "",
+        "| Model | Pass@1 | Pass^4 | Diagnosis | Hard violations | Median passing margin | Graded |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join([row["label"], *summary_cells(row)]) + " |")
+    for row in rows:
+        lines += [
+            "", f"## {row['label']}", "",
+            f"- Graded tickets {row['n_tickets_graded']}/{row['n_tickets']}. Infrastructure errors {row['n_infra_errors']}.",
+            f"- Fault-set macro pass@1 {pct(row['macro_pass_at_1_by_fault_set'])}. "
+            f"95% fault-set bootstrap interval {row['macro_pass_at_1_by_fault_set_ci95']}.", "",
+            "| Family (including pairs) | Pass@1 | Pass^4 | Diagnosis | Hard violations | Median passing margin | Graded |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for family, metrics in row["by_family"].items():
+            lines.append("| " + " | ".join([family, *summary_cells(metrics)]) + " |")
+    (out / "leaderboard.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def render_leaderboard_svg(rows: list[dict[str, Any]], title: str) -> str:
@@ -184,17 +269,60 @@ def build_benchmark_leaderboard(
     split: str,
     tier: str,
     out_dir: str | Path,
+    *,
+    seed_groups: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate multiple model evaluation JSONLs into leaderboard.{md,json,svg}."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     tickets = {tk["ticket_id"]: tk for tk in load_split(manifest_dir, split, tier)}
+    is_v2 = bool(tickets and next(iter(tickets.values())).get("version") == 2)
+    if is_v2:
+        manifest_hash = manifest_sha256(manifest_dir, split)
 
     rows = []
     for label, path in eval_files:
         recs = load_jsonl(path)
+        if is_v2 and (not recs or any(
+            r.get("manifest_hash") != manifest_hash or r.get("split") != split or r.get("tier") != tier
+            for r in recs
+        )):
+            raise ValueError(f"{path} does not contain evaluation rows for this v2 manifest, split, and tier")
         rows.append(summarize_model_eval(label, recs, tickets))
 
+    if is_v2:
+        rows.sort(key=lambda r: (-(r["macro_pass_at_1"] or 0.0), r["label"]))
+        payload = {"split": split, "tier": tier, "n_tickets": len(tickets), "models": rows}
+        if seed_groups:
+            by_label = {row["label"]: row for row in rows}
+            groups = {}
+            for name, labels in seed_groups.items():
+                if len(set(labels)) != len(labels) or len(labels) < 2 or not all(label in by_label for label in labels):
+                    raise ValueError(f"{name!r} must list at least two distinct model labels from this leaderboard")
+                runs = [by_label[label] for label in labels]
+                if any(run["n_tickets"] != run["n_tickets_graded"] or run["n_infra_errors"] for run in runs):
+                    raise ValueError(f"{name!r} has incomplete seed evaluations")
+                fields = ("macro_pass_at_1", "macro_pass_power_4", "diagnosis_accuracy", "hard_violation_rate", "median_margin_of_passes")
+                metrics = {}
+                for key in fields:
+                    values = [run[key] for run in runs]
+                    if all(v is not None for v in values):
+                        metrics[key] = {"mean": float(np.mean(values)), "sd": float(np.std(values, ddof=1))}
+                groups[name] = {"labels": labels, "metrics": metrics}
+            payload["seed_groups"] = groups
+        _write_v2_leaderboard(out, split, tier, rows)
+        if seed_groups:
+            with (out / "leaderboard.md").open("a", encoding="utf-8") as file:
+                file.write("\n## Across training seeds\n\n")
+                for name, group in payload["seed_groups"].items():
+                    score = group["metrics"]["macro_pass_at_1"]
+                    file.write(f"- {name} has mean pass@1 {score['mean']:.1%} ± {score['sd']:.1%} sample SD "
+                               f"over {len(group['labels'])} seeds.\n")
+        (out / "leaderboard.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return payload
+
+    if seed_groups:
+        raise ValueError("seed groups require a v2 manifest")
     # Sort descending by macro pass@1, tie-break by lower hard violation rate.
     rows.sort(key=lambda r: (-r["macro_pass_at_1"], r["hard_violation_rate"], r["label"]))
 

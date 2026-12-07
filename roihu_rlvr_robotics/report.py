@@ -292,7 +292,7 @@ def export_verified_train_dataset(
                 "attempt_id": r["attempt_id"],
                 "ticket_id": r["ticket_id"],
                 "split": "train",
-                "fault_type": r["fault_type"],
+                "fault_type": r.get("fault_type") or "+".join(r["fault_labels"]),
                 "tier": r["tier"],
                 "completion": r["raw_completion"],
                 "reward": r["reward"],
@@ -349,7 +349,7 @@ def generate_comparison_report(
         per_ticket_rows.append(
             {
                 "ticket_id": tid,
-                "fault_type": tickets[tid]["fault_type"],
+                "fault_type": tickets[tid].get("fault_type") or "+".join(tickets[tid]["fault_labels"]),
                 "base_c": bt["c"],
                 "base_n": bt["n"],
                 "base_p": bt["pass_rate"],

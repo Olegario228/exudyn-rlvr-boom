@@ -6,6 +6,7 @@ and 90-180-min `gpumedium` production runs share identical code paths, schemas, 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .benchmark import build_benchmark_leaderboard
-from .grader import GRADER_VERSION, GraderPool, grader_code_hash
+from .grader import GraderPool, grader_code_hash, grader_version_for
 from .plant import exudyn_version
 from .policy import HFLoRAPolicy, MockPolicy, SampledCompletion, VLLMLoRAPolicy
 from .report import generate_comparison_report, load_jsonl
@@ -29,6 +30,7 @@ def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter
             step_gain=getattr(args, "mock_step_gain", 0.08),
             mode=getattr(args, "mock_mode", "mixed"),
         )
+        pol.bin_pass_probs = None
         if adapter_path is not None:
             pol.load_adapter(adapter_path)
         return pol
@@ -48,6 +50,8 @@ def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter
             vllm_gpu_memory_utilization=getattr(args, "vllm_gpu_mem", None),
             vllm_max_model_len=getattr(args, "vllm_max_model_len", 2048),
             vllm_enforce_eager=getattr(args, "vllm_enforce_eager", False),
+            lora_targets=getattr(args, "lora_targets", "attn"),
+            constrained_json=getattr(args, "constrained_json", False),
         )
 
     return HFLoRAPolicy(
@@ -61,6 +65,7 @@ def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter
         attn_implementation=getattr(args, "attn_impl", "sdpa"),
         attach_lora=attach_lora,
         local_files_only=not getattr(args, "allow_online", False),
+        lora_targets=getattr(args, "lora_targets", "attn"),
     )
 
 
@@ -78,13 +83,36 @@ def evaluate_split(
     base_seed: int = 1000,
     workers: int = 4,
     max_retries: int = 1,
+    ablation: str = "none",
+    demonstrations: tuple = (),
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     """Idempotent frozen-harness evaluation: skips attempt_ids already present on disk."""
     out_p = Path(out_jsonl)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     existing = load_jsonl(out_p)
-    seen_ids = {r["attempt_id"] for r in existing if "attempt_id" in r}
     g_hash = grader_code_hash()
+    is_v2 = bool(tickets and tickets[0].get("version") == 2)
+    decoding = {"temperature": temperature, "top_p": 1.0, "top_k": 0, "max_new_tokens": max_new_tokens}
+    if is_v2:
+        decoding.update(ablation=ablation, shots=len(demonstrations), constrained_json=constrained_json)
+        protocol = {
+            "checkpoint": checkpoint_label, "model_id": model_id, "manifest_hash": manifest_hash,
+            "grader_hash": g_hash, "split": tickets[0]["split"], "tier": tickets[0]["tier"], "decoding": decoding,
+            "seed": base_seed, "draws": draws_per_ticket,
+            "tickets": [t["ticket_id"] for t in tickets],
+            "shots": demonstrations,
+        }
+        protocol_id = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()[:16]
+        if any(r.get("protocol_id") != protocol_id for r in existing):
+            raise ValueError(f"{out_p} was generated with a different evaluation protocol")
+    seen_ids = {r["attempt_id"] for r in existing if "attempt_id" in r}
+    if temperature == 0.0 and draws_per_ticket != 1:
+        raise ValueError("greedy evaluation requires exactly one draw")
+
+    def prompt(tk):
+        msgs = render_prompt(tk)
+        return [msgs[0], *demonstrations, *msgs[1:]]
     t0 = time.monotonic()
     new_written = 0
 
@@ -102,7 +130,7 @@ def evaluate_split(
 
         if pending_tickets and hasattr(policy, "generate_groups_batch"):
             batched_comps = policy.generate_groups_batch(
-                [render_prompt(tk) for tk, _, _ in pending_tickets],
+                [prompt(tk) for tk, _, _ in pending_tickets],
                 group_size=draws_per_ticket,
                 seeds=[s for _, _, s in pending_tickets],
                 max_new_tokens=max_new_tokens,
@@ -114,7 +142,7 @@ def evaluate_split(
                 (
                     (tk, needed_draws, eval_seed),
                     policy.generate_group(
-                        render_prompt(tk),
+                        prompt(tk),
                         tk,
                         group_size=draws_per_ticket,
                         seed=eval_seed,
@@ -138,20 +166,17 @@ def evaluate_split(
                     "checkpoint": checkpoint_label,
                     "ticket_id": tk["ticket_id"],
                     "split": tk["split"],
-                    "fault_type": tk["fault_type"],
+                    "fault_type": tk.get("fault_type") or "+".join(tk.get("fault_labels", [])),
+                    "fault_labels": tk.get("fault_labels"),
                     "tier": tk["tier"],
                     "draw_idx": d,
                     "seed": eval_seed,
                     "model_id": model_id,
-                    "grader_version": GRADER_VERSION,
+                    "grader_version": grader_version_for(tk),
+                    "components": gres.get("components"),
                     "grader_hash": g_hash,
                     "manifest_hash": manifest_hash,
-                    "decoding": {
-                        "temperature": temperature,
-                        "top_p": 1.0,
-                        "top_k": 0,
-                        "max_new_tokens": max_new_tokens,
-                    },
+                    "decoding": decoding,
                     "raw_completion": c.text,
                     "n_completion_tokens": len(c.completion_ids),
                     "termination": c.termination,
@@ -165,6 +190,8 @@ def evaluate_split(
                     "episodes": gres["episodes"],
                     "error": gres.get("error"),
                 }
+                if is_v2:
+                    rec["protocol_id"] = protocol_id
                 lines.append(json.dumps(rec) + "\n")
                 seen_ids.add(attempt_id)
                 new_written += 1
@@ -190,12 +217,71 @@ def cmd_build_manifests(args: argparse.Namespace) -> None:
     print(json.dumps({"manifest_dir": args.manifest_dir, "exudyn_version": exudyn_version(), "sha256": hashes}, indent=2))
 
 
+def cmd_build_manifests_v2(args: argparse.Namespace) -> None:
+    from .tasks_v2 import SPLITS_V2, merge_shards, split_counts, write_manifest_metadata, write_manifests_v2
+
+    splits = tuple(args.splits.split(",")) if args.splits else tuple(s for s in SPLITS_V2 if s != "private_test")
+    if args.merge_shards:
+        hashes = {s: merge_shards(args.manifest_dir, s, args.merge_shards, scale=args.scale) for s in splits}
+        write_manifest_metadata(Path(args.manifest_dir), split_counts(args.scale), hashes, args.scale)
+    else:
+        hashes = write_manifests_v2(
+            args.manifest_dir, scale=args.scale, splits=splits, shard=args.shard, n_shards=args.n_shards,
+            falsify_budget=args.falsify_budget, verbose=args.verbose,
+        )
+    print(json.dumps({"manifest_dir": args.manifest_dir, "exudyn_version": exudyn_version(), "sha256": hashes}, indent=2))
+
+
+def cmd_train_v2(args: argparse.Namespace) -> None:
+    from .train_v2 import TrainConfigV2, build_train_pool, run_training_v2
+
+    tiers = tuple(args.tiers.split(","))
+    pool = build_train_pool(args.manifest_dir, "train", tiers)
+    dev = load_split(args.manifest_dir, "dev", "medium")
+    try:
+        unseen = load_split(args.manifest_dir, "dev_unseen_combo", "medium")
+    except FileNotFoundError:
+        unseen = []
+    m_hash = manifest_sha256(args.manifest_dir, "train")
+    resume_adapter = None
+    if args.resume_from:
+        checkpoint = Path(args.resume_from)
+        if not (checkpoint / "trainer_meta.json").is_file() or not (checkpoint / "adapter").is_dir():
+            raise ValueError(f"incomplete training checkpoint: {checkpoint}")
+        resume_adapter = str(checkpoint / "adapter")
+    if args.backend != "mock":
+        import torch
+
+        torch.manual_seed(args.seed)
+    pol = _build_policy(args, attach_lora=True, adapter_path=resume_adapter)
+    cfg = TrainConfigV2(
+        tier="medium" if "medium" in tiers else "easy",
+        batch_tickets=args.batch_tickets, group_size=args.group_size, hard_group_size=args.hard_group_size,
+        oversample=args.oversample, max_sampling_rounds=args.max_sampling_rounds, max_steps=args.max_steps,
+        epochs=args.epochs, eps_low=args.eps_low,
+        eps_high=args.eps_high, token_level=not args.sequence_level, std_norm=args.std_norm, kl_beta=args.kl_beta,
+        microbatch_size=args.microbatch_size, limit_scale=args.limit_scale, temperature=args.temperature,
+        max_new_tokens=args.max_new_tokens, old_logps_source=args.old_logps_source, curriculum=not args.no_curriculum,
+        easy_fraction=args.easy_fraction, easy_floor_bins=tuple(b for b in args.easy_floor_bins.split(",") if b),
+        dev_eval_every=args.dev_eval_every, dev_draws=args.dev_draws, patience=args.patience, seed=args.seed,
+        workers=args.workers, checkpoint_every=args.checkpoint_every, snapshot_every=args.snapshot_every,
+        max_wall_minutes=args.max_wall_minutes,
+    )
+    summary = run_training_v2(
+        pol, pool, args.out_dir, cfg, manifest_hash=m_hash, model_id=args.model_path,
+        dev_tickets=dev, dev_unseen_tickets=unseen, resume_from=args.resume_from,
+    )
+    print(json.dumps(summary, indent=2))
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     """Dev-only tier calibration: sample 4 draws per dev ticket per tier to find mixed signal."""
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     pol = _build_policy(args, attach_lora=False)
-    tiers = args.tiers.split(",")
+    tickets = load_split(args.manifest_dir, "dev", "easy")
+    is_v2 = bool(tickets and tickets[0].get("version") == 2)
+    tiers = args.tiers.split(",") if args.tiers else ("easy", "medium") if is_v2 else ("easy", "medium", "hard")
     summary: dict[str, Any] = {}
 
     for tier in tiers:
@@ -273,16 +359,26 @@ def cmd_smoke(args: argparse.Namespace) -> None:
     with GraderPool(workers=args.workers) as pool:
         graded = pool.grade_batch([(c.text, train_ticket, c.termination) for c in comps])
     rewards = [float(r["reward"]) for r in graded if r["status"] == "graded"]
-    advs, is_equal = group_advantages(rewards)
+    if train_ticket.get("version") == 2:
+        from .rl_math import group_advantages_v2
+
+        make_advantages = group_advantages_v2
+    else:
+        make_advantages = group_advantages
+    advs, is_equal = make_advantages(rewards)
 
     used_synthetic_fixture = False
     if is_equal or len(advs) != len(comps):
         # Labeled deterministic fixture ONLY to confirm weight movement works if sampled group happened to tie.
         used_synthetic_fixture = True
         fixture_rewards = [1.0 if i % 2 == 0 else 0.0 for i in range(len(comps))]
-        advs, _ = group_advantages(fixture_rewards)
+        advs, _ = make_advantages(fixture_rewards)
 
-    upd_stats = pol.grpo_update_step(comps, advs, kl_beta=0.0, microbatch_size=args.microbatch_size)
+    if train_ticket.get("version") == 2:
+        upd_stats = pol.ppo_update_step(comps, advs, microbatch_size=args.microbatch_size,
+                                         old_logps_source="sampler", temperature=args.temperature)
+    else:
+        upd_stats = pol.grpo_update_step(comps, advs, kl_beta=0.0, microbatch_size=args.microbatch_size)
     group_wall_s = round(time.monotonic() - t_grp0, 3)
 
     # 2. Adapter save / reload roundtrip (for vLLM, reuse the single engine via LoRARequest to avoid dual-engine OOM).
@@ -333,7 +429,7 @@ def cmd_smoke(args: argparse.Namespace) -> None:
         "arch": platform.machine(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "exudyn_version": exudyn_version(),
-        "grader_version": GRADER_VERSION,
+        "grader_version": grader_version_for(train_ticket),
         "grader_hash": grader_code_hash(),
         "model_path": args.model_path,
         "backend": args.backend,
@@ -395,7 +491,27 @@ def cmd_train(args: argparse.Namespace) -> None:
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
+    from .tasks_v2 import ablate_evidence, calibration_subset, few_shot_examples
+
     tickets = load_split(args.manifest_dir, args.split, args.tier)
+    if not tickets:
+        raise ValueError("cannot evaluate an empty manifest")
+    is_v2 = tickets[0].get("version") == 2
+    if not is_v2 and (args.ablation != "none" or args.shots or args.constrained_json or args.per_family):
+        raise ValueError("ablations, shots, constrained decoding and family calibration require v2")
+    if args.constrained_json and args.backend != "vllm":
+        raise ValueError("--constrained-json requires --backend vllm")
+    if args.vllm_max_model_len is None:
+        args.vllm_max_model_len = 8192 if args.shots else 4096 if is_v2 else 2048
+    if args.per_family:
+        if args.split != "dev":
+            raise ValueError("--per-family is for the dev calibration split")
+        tickets = calibration_subset(tickets, args.per_family)
+    if args.ablation != "none":
+        tickets = ablate_evidence(tickets, args.ablation, args.seed)
+    examples = ()
+    if args.shots:
+        examples = few_shot_examples(load_split(args.manifest_dir, "train", args.tier), args.shots)
     m_hash = manifest_sha256(args.manifest_dir, args.split)
     pol = _build_policy(args, attach_lora=False, adapter_path=args.adapter_path)
     res = evaluate_split(
@@ -410,7 +526,16 @@ def cmd_eval(args: argparse.Namespace) -> None:
         temperature=args.temperature,
         base_seed=args.seed,
         workers=args.workers,
+        ablation=args.ablation,
+        demonstrations=examples,
+        constrained_json=args.constrained_json,
     )
+    if is_v2:
+        from .benchmark import summarize_model_eval
+
+        res["metrics"] = summarize_model_eval(
+            args.label, load_jsonl(args.out_jsonl), {tk["ticket_id"]: tk for tk in tickets}, ks=(1, 4, 8, 16),
+        )
     print(json.dumps(res, indent=2))
 
 
@@ -443,18 +568,35 @@ def cmd_benchmark_summary(args: argparse.Namespace) -> None:
         eval_pairs.append((label, path))
     if not eval_pairs:
         raise ValueError("No evaluation JSONL files found (pass --results-dir or --model-jsonl LABEL=PATH)")
-    res = build_benchmark_leaderboard(eval_pairs, args.manifest_dir, args.split, args.tier, args.out_dir)
+    seed_groups = {}
+    for spec in args.seed_group:
+        name, sep, labels = spec.partition("=")
+        if not sep or not name or name in seed_groups:
+            raise ValueError("--seed-group expects a unique NAME=LABEL,LABEL,...")
+        seed_groups[name] = labels.split(",")
+    res = build_benchmark_leaderboard(eval_pairs, args.manifest_dir, args.split, args.tier, args.out_dir, seed_groups=seed_groups)
     print(json.dumps({"leaderboard_md": str(Path(args.out_dir) / "leaderboard.md"), "n_models": len(res["models"])}, indent=2))
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="CSC Roihu Exudyn Robotics RLVR Pipeline")
+    p = argparse.ArgumentParser(description="Exudyn boom controller repair benchmark and RLVR pipeline")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_bm = sub.add_parser("build-manifests", help="Generate and validate train/dev/test/stress manifests")
     p_bm.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
     p_bm.add_argument("--skip-validate", action="store_true")
     p_bm.set_defaults(func=cmd_build_manifests)
+
+    p_b2 = sub.add_parser("build-manifests-v2", help="Generate and validate the v2 splits (shardable for Slurm array jobs)")
+    p_b2.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests_v2")
+    p_b2.add_argument("--scale", type=float, default=1.0, help="fraction of the full split sizes (1.0 = 5000 train tickets)")
+    p_b2.add_argument("--splits", default="", help="comma list; default = every split except private_test")
+    p_b2.add_argument("--shard", type=int, default=0)
+    p_b2.add_argument("--n-shards", type=int, default=1)
+    p_b2.add_argument("--merge-shards", type=int, default=0, help="merge N shard files per split instead of building")
+    p_b2.add_argument("--falsify-budget", type=int, default=24)
+    p_b2.add_argument("--verbose", action="store_true")
+    p_b2.set_defaults(func=cmd_build_manifests_v2)
 
     def add_common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
@@ -474,10 +616,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--mock-step-gain", type=float, default=0.08)
         sp.add_argument("--mock-mode", default="mixed")
 
-    p_cal = sub.add_parser("calibrate", help="Dev-only calibration across easy/medium/hard tiers")
+    p_cal = sub.add_parser("calibrate", help="Dev-only calibration across prompt tiers")
     add_common(p_cal)
     p_cal.add_argument("--out-dir", required=True)
-    p_cal.add_argument("--tiers", default="easy,medium,hard")
+    p_cal.add_argument("--tiers", default=None, help="defaults to easy,medium for v2 or easy,medium,hard for v1")
     p_cal.add_argument("--draws", type=int, default=4)
     p_cal.add_argument("--limit-tickets", type=int, default=4)
     p_cal.set_defaults(func=cmd_calibrate)
@@ -512,19 +654,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--stop-after-steps", type=int, default=None)
     p_tr.set_defaults(func=cmd_train)
 
-    p_ev = sub.add_parser("eval", help="Frozen-harness evaluation on dev/test/stress split")
+    p_t2 = sub.add_parser("train-v2", help="v2 RL loop: dynamic sampling, curriculum, clipped reuse, dev early stopping")
+    add_common(p_t2)
+    p_t2.set_defaults(manifest_dir="roihu_rlvr_robotics/manifests_v2", vllm_max_model_len=4096)
+    p_t2.add_argument("--out-dir", required=True)
+    p_t2.add_argument("--tiers", default="easy,medium", help="tiers loaded into the pool (easy mix is set by --easy-fraction)")
+    p_t2.add_argument("--batch-tickets", type=int, default=64)
+    p_t2.add_argument("--group-size", type=int, default=16)
+    p_t2.add_argument("--hard-group-size", type=int, default=32)
+    p_t2.add_argument("--oversample", type=float, default=1.5)
+    p_t2.add_argument("--max-sampling-rounds", type=int, default=3)
+    p_t2.add_argument("--max-steps", type=int, default=200)
+    p_t2.add_argument("--epochs", type=int, default=2)
+    p_t2.add_argument("--eps-low", type=float, default=0.2)
+    p_t2.add_argument("--eps-high", type=float, default=0.28)
+    p_t2.add_argument("--sequence-level", action="store_true", help="sequence-mean loss instead of token-level")
+    p_t2.add_argument("--std-norm", action="store_true", help="divide advantages by the group std (v1 behaviour)")
+    p_t2.add_argument("--kl-beta", type=float, default=0.0)
+    p_t2.add_argument("--microbatch-size", type=int, default=4)
+    p_t2.add_argument("--limit-scale", type=float, default=0.9)
+    p_t2.add_argument("--old-logps-source", choices=("recompute", "sampler"), default="sampler")
+    p_t2.add_argument("--no-curriculum", action="store_true")
+    p_t2.add_argument("--easy-fraction", type=float, default=0.0, help="initial share of easy tickets (3B: 0.5, 7B: 0.0)")
+    p_t2.add_argument("--easy-floor-bins", default="", help="comma list of fault bins pinned to >=20%% easy tickets")
+    p_t2.add_argument("--dev-eval-every", type=int, default=25)
+    p_t2.add_argument("--dev-draws", type=int, default=2)
+    p_t2.add_argument("--patience", type=int, default=4)
+    p_t2.add_argument("--lora-r", type=int, default=32)
+    p_t2.add_argument("--lora-alpha", type=int, default=64)
+    p_t2.add_argument("--lora-targets", choices=("attn", "all"), default="all")
+    p_t2.add_argument("--lr", type=float, default=1e-5)
+    p_t2.add_argument("--checkpoint-every", type=int, default=5)
+    p_t2.add_argument("--snapshot-every", type=int, default=0)
+    p_t2.add_argument("--max-wall-minutes", type=float, default=None)
+    p_t2.add_argument("--resume-from", default=None)
+    p_t2.set_defaults(func=cmd_train_v2)
+
+    p_ev = sub.add_parser("eval", help="Evaluate a policy on a frozen manifest split")
     add_common(p_ev)
-    p_ev.add_argument("--split", choices=("dev", "test", "stress"), required=True)
+    p_ev.add_argument("--split", required=True,
+                      help="v1: dev|test|stress; v2: dev, dev_unseen_combo, test_seen, test_unseen_combo, test_unseen_family, stress, private_test")
     p_ev.add_argument("--tier", default="medium")
     p_ev.add_argument("--adapter-path", default=None)
     p_ev.add_argument("--label", required=True)
     p_ev.add_argument("--out-jsonl", required=True)
     p_ev.add_argument("--draws", type=int, default=4)
-    p_ev.set_defaults(func=cmd_eval)
+    p_ev.add_argument("--ablation", choices=("none", "trace-shuffle", "raw-trace-shuffle", "features-removed", "hint-removed", "calibration-hidden"), default="none")
+    p_ev.add_argument("--per-family", type=int, default=0, help="sample this many single-fault dev tickets per family")
+    p_ev.add_argument("--shots", type=int, choices=(0, 3), default=0, help="insert diverse examples from the training split")
+    p_ev.add_argument("--constrained-json", action="store_true", help="constrain v2 output schema using vLLM structured outputs")
+    p_ev.set_defaults(func=cmd_eval, vllm_max_model_len=None)
 
     p_rp = sub.add_parser("report", help="Generate Markdown report, SVG matched trace, and train export")
     p_rp.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
-    p_rp.add_argument("--split", choices=("dev", "test", "stress"), default="test")
+    p_rp.add_argument("--split", default="test")
     p_rp.add_argument("--tier", default="medium")
     p_rp.add_argument("--base-jsonl", required=True)
     p_rp.add_argument("--adapter-jsonl", required=True)
@@ -533,12 +716,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--expected-draws", type=int, default=4)
     p_rp.set_defaults(func=cmd_report)
 
-    p_bs = sub.add_parser("benchmark-summary", help="Aggregate multiple model eval JSONLs into a leaderboard + SVG")
+    p_bs = sub.add_parser("benchmark-summary", help="Aggregate model evaluation JSONL files into a leaderboard")
     p_bs.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
-    p_bs.add_argument("--split", choices=("dev", "test", "stress"), default="test")
+    p_bs.add_argument("--split", default="test")
     p_bs.add_argument("--tier", default="easy")
     p_bs.add_argument("--results-dir", default=None, help="Directory containing eval_<split>_<tier>_<label>.jsonl files")
     p_bs.add_argument("--model-jsonl", action="append", help="Explicit LABEL=PATH pair (repeatable)")
+    p_bs.add_argument("--seed-group", action="append", default=[], help="v2 seed summary NAME=LABEL,LABEL,...")
     p_bs.add_argument("--out-dir", required=True)
     p_bs.set_defaults(func=cmd_benchmark_summary)
 

@@ -6,6 +6,8 @@ An LLM receives a commissioning ticket for a faulty boom controller and must rep
 
 This repository contains the benchmark (frozen tickets and grader), the training and evaluation pipeline, and the results of a first experiment. All runs reported here were performed on one NVIDIA GH200 GPU on the CSC Roihu supercomputer (Finland).
 
+The results below use **v1**. The [v2 reproduction guide](docs/benchmark-v2.md) describes the revised benchmark, shortcut checks, and RL training and evaluation commands.
+
 > **In short.** On 12 held-out test tickets with eight sampled attempts each, RLVR took Qwen2.5-Coder-7B-Instruct from **3/96 to 96/96** passing attempts, with hard safety violations falling from 44/96 to 0/96. Training took about 11 minutes. Untuned Qwen2.5-Coder models up to 32B score 2–17% on the same prompts. **There is an important caveat.** In this first version of the benchmark, a single fixed patch per fault family, with no model at all, also passes every test ticket. The model learned to reliably produce a passing repair for two familiar fault families. The experiment does not show that it can diagnose new kinds of controller faults. Section 4 has the evidence, and section 5 says what to change.
 
 <p align="center"><img src="docs/figures/leaderboard_test.svg" alt="Pass@1 on held-out test tickets for six policies, medium and easy prompts" width="100%"></p>
