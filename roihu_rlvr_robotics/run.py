@@ -117,7 +117,8 @@ def evaluate_split(
     is_v2 = bool(tickets and tickets[0].get("version") == 2)
     decoding = {"temperature": temperature, "top_p": 1.0, "top_k": 0, "max_new_tokens": max_new_tokens}
     if is_v2:
-        decoding.update(ablation=ablation, shots=len(demonstrations), constrained_json=constrained_json)
+        decoding.update(ablation=ablation, shots=len(demonstrations), constrained_json=constrained_json,
+                        reasoning=bool(tickets[0].get("reasoning")))
         protocol = {
             "checkpoint": checkpoint_label, "model_id": model_id, "manifest_hash": manifest_hash,
             "grader_hash": g_hash, "split": tickets[0]["split"], "tier": tickets[0]["tier"], "decoding": decoding,
@@ -532,6 +533,12 @@ def cmd_eval(args: argparse.Namespace) -> None:
         tickets = calibration_subset(tickets, args.per_family)
     if args.ablation != "none":
         tickets = ablate_evidence(tickets, args.ablation, args.seed)
+    if getattr(args, "reasoning", False):
+        if not is_v2:
+            raise ValueError("--reasoning requires v2 tickets")
+        if args.max_new_tokens < 512:
+            raise ValueError("--reasoning needs --max-new-tokens of at least 512 (the analysis precedes the answer)")
+        tickets = [dict(tk, reasoning=True) for tk in tickets]
     examples = ()
     if args.shots:
         examples = few_shot_examples(load_split(args.manifest_dir, "train", args.tier), args.shots)
@@ -726,6 +733,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--per-family", type=int, default=0, help="sample this many single-fault dev tickets per family")
     p_ev.add_argument("--shots", type=int, choices=(0, 3), default=0, help="insert diverse examples from the training split")
     p_ev.add_argument("--constrained-json", action="store_true", help="constrain v2 output schema using vLLM structured outputs")
+    p_ev.add_argument("--reasoning", action="store_true",
+                      help="v2: ask for a brief ungraded 'reasoning' field before the answer (use --max-new-tokens >= 512)")
     p_ev.set_defaults(func=cmd_eval, vllm_max_model_len=None)
 
     p_rp = sub.add_parser("report", help="Generate Markdown report, SVG matched trace, and train export")

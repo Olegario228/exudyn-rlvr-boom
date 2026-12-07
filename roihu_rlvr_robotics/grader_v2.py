@@ -2,6 +2,7 @@
 
 Answer format (one JSON object):
     {"diagnosis": ["sensor_bias"], "patch": {"theta_m": "theta_raw - (rest_reading - rest_true)"}}
+An optional leading "reasoning" string is accepted and ignored by grading.
 
 * `patch` lists ONLY the controller lines the model overwrites; every other line keeps the deployed
   (possibly faulty) expression. Unknown keys are schema errors.
@@ -40,9 +41,13 @@ PARTIAL_CAP = 0.49
 MARGIN_FULL = 0.10
 MAX_DIAGNOSIS_LABELS = 2
 MAX_FAIL_REWARD = W_PATCH * PARTIAL_CAP + W_DIAG  # 0.493
+MAX_REASONING_CHARS = 4000
+MAX_RAW_BYTES_V2 = MAX_RAW_BYTES + MAX_REASONING_CHARS * 2  # room for the optional reasoning field
+
 ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
+        "reasoning": {"type": "string", "maxLength": MAX_REASONING_CHARS},
         "diagnosis": {"type": "array", "items": {"enum": list(LABELS)}, "minItems": 1, "maxItems": 2},
         "patch": {"type": "object", "properties": {k: {"type": "string"} for k in PATCHABLE_KEYS},
                   "additionalProperties": False},
@@ -64,7 +69,7 @@ _FENCED_JSON_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL | re
 
 def parse_v2_answer(raw_text: str) -> tuple[list[str], dict[str, str], bool]:
     """Return (labels, patch, labels_valid). Raises PatchParseError on structural problems."""
-    if not isinstance(raw_text, str) or len(raw_text.encode("utf-8", errors="replace")) > MAX_RAW_BYTES:
+    if not isinstance(raw_text, str) or len(raw_text.encode("utf-8", errors="replace")) > MAX_RAW_BYTES_V2:
         raise PatchParseError("schema_error", "answer exceeds size limit")
     stripped = raw_text.strip()
     m = _FENCED_JSON_RE.match(stripped)
@@ -78,8 +83,11 @@ def parse_v2_answer(raw_text: str) -> tuple[list[str], dict[str, str], bool]:
         obj = json.loads(candidate, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError) as exc:
         raise PatchParseError("schema_error", "answer must be one JSON object") from exc
-    if not isinstance(obj, dict) or set(obj) != {"diagnosis", "patch"}:
-        raise PatchParseError("schema_error", "top-level keys must be diagnosis and patch")
+    # An optional free-text "reasoning" field may come first; it is never graded.
+    if not isinstance(obj, dict) or set(obj) - {"reasoning"} != {"diagnosis", "patch"}:
+        raise PatchParseError("schema_error", "top-level keys must be diagnosis and patch (plus optional reasoning)")
+    if "reasoning" in obj and (not isinstance(obj["reasoning"], str) or len(obj["reasoning"]) > MAX_REASONING_CHARS):
+        raise PatchParseError("schema_error", f"reasoning must be a string of at most {MAX_REASONING_CHARS} characters")
     diag = obj["diagnosis"]
     if not isinstance(diag, list) or not (1 <= len(diag) <= MAX_DIAGNOSIS_LABELS) or not all(isinstance(x, str) for x in diag):
         raise PatchParseError("schema_error", "diagnosis must be a list of 1-2 label strings")

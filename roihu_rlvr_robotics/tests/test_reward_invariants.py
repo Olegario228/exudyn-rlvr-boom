@@ -120,3 +120,21 @@ def test_light_lift_distinguishes_conditional_anti_windup(v2_sample):
     assert not grade.passed
     lift = next(ep for ep in grade.episodes if ep["scenario_id"] == "sc_light_fast_lift")
     assert lift["anti_windup_failures"] > 0
+
+
+def test_optional_reasoning_field_is_accepted_and_never_graded(v2_sample):
+    tk = _tk(v2_sample)
+    ref = v2_sample["ff_missing"]["reference_patch"]
+    labels = v2_sample["ff_missing"]["fault_labels"]
+    plain = grade_ticket_completion(json.dumps({"diagnosis": labels, "patch": ref}), tk)
+    for note in ("", "feedforward is 0 vs design +6.2 Nm, so u_ff is missing", "x" * 3000):
+        r = grade_ticket_completion(json.dumps({"reasoning": note, "diagnosis": labels, "patch": ref}), tk)
+        assert r.parse_ok and r.reward == plain.reward and r.passed == plain.passed
+    # reasoning cannot rescue a wrong answer, and malformed reasoning is a schema error
+    wrong = grade_ticket_completion(json.dumps({"reasoning": "u_ff is fine", "diagnosis": ["kd_sign"], "patch": {}}), tk)
+    assert not wrong.passed
+    for bad in ({"reasoning": 3, "diagnosis": labels, "patch": ref},
+                {"reasoning": "x" * 5000, "diagnosis": labels, "patch": ref},
+                {"notes": "x", "diagnosis": labels, "patch": ref}):
+        r = grade_ticket_completion(json.dumps(bad), tk)
+        assert r.reward == 0.0 and not r.parse_ok

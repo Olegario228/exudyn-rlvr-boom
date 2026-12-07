@@ -450,7 +450,9 @@ def oracle_cross_check(raw: dict, *, tol_iae: float = 0.05) -> bool:
 # ----------------------------------------------------------------------------------------------
 # Bumped whenever prompt wording changes; part of the eval protocol id so results of different prompts never mix.
 # 2: label glossary, explicit patch semantics, design values for every replay probe, n/a hold features after a stop.
-PROMPT_VERSION = 2
+# 3: the listing is stated to be correct (firmware faults are undone with the listing's line), lines cannot reference
+#    themselves, and an optional ungraded "reasoning" field (ticket["reasoning"]) before the answer.
+PROMPT_VERSION = 3
 LEGACY_TRACE_HEADER ="  t(s)  | target | theta_ref_encoder | theta_sensor | omega(rad/s) | u_applied(Nm) | u_ff(Nm)"
 
 
@@ -497,17 +499,24 @@ def render_prompt_v2(ticket: dict) -> list[dict[str, str]]:
     )
     labels = ", ".join(F.LABELS)
     cmd_lim = p.get("cmd_limit_mult", 10.0) * p["tau_max"]
+    reasoning = bool(ticket.get("reasoning"))
+    answer_shape = (
+        '{"reasoning": "<your short analysis>", "diagnosis": [<one or two fault labels>], "patch": {<line>: <expression>, ...}}'
+        if reasoning else '{"diagnosis": [<one or two fault labels>], "patch": {<line>: <expression>, ...}}'
+    )
     system_msg = (
-        "You are a robotics control engineer commissioning a sampled-time rotary boom. The controller listing is the DESIGN "
-        "intent: the deployed firmware may differ from it in some lines, and the angle sensor or the actuator may be defective. "
-        "Use the diagnostic evidence to decide what is wrong. Reply with ONLY one JSON object "
-        '{"diagnosis": [<one or two fault labels>], "patch": {<line>: <expression>, ...}}. '
-        "`patch` contains only the lines you overwrite on the deployed controller (it may be {}); every other line stays as deployed. "
-        "The deployed code is not shown. Each patch value REPLACES the whole right-hand side of that line: to undo a firmware "
-        "deviation, write the line's correct expression (not a correction relative to it); a sensor or actuator defect is "
-        "compensated in software on its line using the calibration symbols. "
+        "You are a robotics control engineer commissioning a sampled-time rotary boom. The controller listing is the correct "
+        "DESIGN. The deployed firmware may deviate from it in some lines (firmware faults: the listing itself is right, the "
+        "deployed line is not), and the angle sensor or the actuator may be defective (hardware faults). "
+        f"Use the diagnostic evidence to decide what is wrong. Reply with ONLY one JSON object {answer_shape}. "
+        + ("In `reasoning`, compare the measurements with their design values step by step (keep it brief); it is not graded. "
+           if reasoning else "")
+        + "`patch` contains only the lines you overwrite on the deployed controller (it may be {}); every other line stays as deployed. "
+        "The deployed code is not shown. Each patch value REPLACES the whole right-hand side of that line: a firmware fault is "
+        "undone by writing that line's expression from the design listing; a hardware fault is compensated in software on its "
+        "line using the calibration symbols. A patched line cannot use its own name (there is no 'previous value' of it). "
         "Only overwrite lines needed to repair the injected defects. Rewriting unaffected lines fails the patch check. "
-        "No prose and no markdown."
+        "No prose and no markdown outside the JSON object."
     )
     easy_block = f"\n{_cookbook()}\n" if ticket["tier"] == "easy" and not ticket.get("hide_hint") else ""
     calibration = (
@@ -544,8 +553,9 @@ def render_prompt_v2(ticket: dict) -> list[dict[str, str]]:
         f"{ALLOWED_EXPR_SPEC}\n"
         f"Patch keys must be bare variable names from: {', '.join(ticket['patch_keys'])} (NOT full `name = expr` lines), "
         f"and each value must be the right-hand-side scalar expression only (using ONLY the listed available variables).\n"
-        f"Output ONLY one raw JSON object (no markdown fences, no prose). Format example (placeholder names, not a real answer): "
-        f'{{"diagnosis": ["<label>"], "patch": {{"<var_name>": "<rhs_expression>"}}}}'
+        f"Output ONLY one raw JSON object (no markdown fences, no prose outside it). Format example (placeholder names, not a real answer): "
+        + ('{"reasoning": "<analysis>", "diagnosis": ["<label>"], "patch": {"<var_name>": "<rhs_expression>"}}'
+           if reasoning else '{"diagnosis": ["<label>"], "patch": {"<var_name>": "<rhs_expression>"}}')
     )
     return [{"role": "system", "content": system_msg}, {"role": "user", "content": user_msg}]
 

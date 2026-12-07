@@ -39,6 +39,12 @@ TEMP="${TEMP:-0.7}"
 WORKERS="${WORKERS:-48}"
 VLLM_GPU_MEM="${VLLM_GPU_MEM:-0.85}"
 RUN_BASELINES="${RUN_BASELINES:-0}"
+REASONING="${REASONING:-0}"          # 1 = ask for an ungraded "reasoning" field before the answer
+if [[ "${REASONING}" == "1" ]]; then
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-768}"; REASONING_FLAG="--reasoning"; TAG="-reason"
+else
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-192}"; REASONING_FLAG=""; TAG=""
+fi
 RUN_ABLATIONS="${RUN_ABLATIONS:-1}"
 ABLATION_SPLIT="${ABLATION_SPLIT:-test_unseen_combo}"
 
@@ -69,7 +75,7 @@ seed_for_split() {
   esac
 }
 
-echo "=== v2 Eval ${SLURM_JOB_ID} | tier=${TIER} | splits=${SPLITS} | draws=${DRAWS} | T=${TEMP} ==="
+echo "=== v2 Eval ${SLURM_JOB_ID} | tier=${TIER} | splits=${SPLITS} | draws=${DRAWS} | T=${TEMP} | reasoning=${REASONING} | max_new_tokens=${MAX_NEW_TOKENS} ==="
 echo "    RUN_BASELINES=${RUN_BASELINES} MODEL_NAMES=${MODEL_NAMES:-<all 4>} ADAPTER_PATH=${ADAPTER_PATH:-<none>} MANIFEST_DIR=${MANIFEST_DIR}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
@@ -111,18 +117,18 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
       run_eval \
         --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
         --model-path "${mpath}" --split "${split}" --tier "${TIER}" \
-        --label "${mname}-sample" --draws "${DRAWS}" --temperature "${TEMP}" \
-        --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
-        --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}-sample.jsonl"
+        --label "${mname}${TAG}-sample" --draws "${DRAWS}" --temperature "${TEMP}" \
+        --max-new-tokens "${MAX_NEW_TOKENS}" ${REASONING_FLAG} --seed "${sval}" --workers "${WORKERS}" \
+        --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}${TAG}-sample.jsonl"
 
       # 2. Greedy (T=0, 1 draw)
       echo "--- ${mname} [greedy] on ${split} ---"
       run_eval \
         --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
         --model-path "${mpath}" --split "${split}" --tier "${TIER}" \
-        --label "${mname}-greedy" --draws 1 --temperature 0.0 \
-        --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
-        --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}-greedy.jsonl"
+        --label "${mname}${TAG}-greedy" --draws 1 --temperature 0.0 \
+        --max-new-tokens "${MAX_NEW_TOKENS}" ${REASONING_FLAG} --seed "${sval}" --workers "${WORKERS}" \
+        --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}${TAG}-greedy.jsonl"
 
       # 3. 3-shot train-only demonstrations (12288 context: 3 demos + ticket is ~8.3k tokens)
       if [[ "${INCLUDE_3SHOT:-1}" == "1" ]]; then
@@ -131,9 +137,9 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
           --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
           --vllm-max-model-len 12288 \
           --model-path "${mpath}" --split "${split}" --tier "${TIER}" --shots 3 \
-          --label "${mname}-3shot" --draws "${DRAWS}" --temperature "${TEMP}" \
-          --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
-          --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}-3shot.jsonl"
+          --label "${mname}${TAG}-3shot" --draws "${DRAWS}" --temperature "${TEMP}" \
+          --max-new-tokens "${MAX_NEW_TOKENS}" ${REASONING_FLAG} --seed "${sval}" --workers "${WORKERS}" \
+          --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}${TAG}-3shot.jsonl"
       fi
 
       # 4. Grammar-constrained JSON decoding
@@ -142,9 +148,9 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
         run_eval \
           --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
           --model-path "${mpath}" --split "${split}" --tier "${TIER}" --constrained-json \
-          --label "${mname}-json" --draws "${DRAWS}" --temperature "${TEMP}" \
-          --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
-          --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}-json.jsonl"
+          --label "${mname}${TAG}-json" --draws "${DRAWS}" --temperature "${TEMP}" \
+          --max-new-tokens "${MAX_NEW_TOKENS}" ${REASONING_FLAG} --seed "${sval}" --workers "${WORKERS}" \
+          --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}${TAG}-json.jsonl"
       fi
     done
   done
@@ -153,7 +159,7 @@ fi
 if [[ -n "${ADAPTER_PATH:-}" ]]; then
   MODEL_NAME="${MODEL_NAME:-Qwen2.5-Coder-7B-Instruct}"
   MODEL_LOCAL_DIR="${MODEL_LOCAL_DIR:-${MODELS_ROOT}/${MODEL_NAME}}"
-  ADAPTER_LABEL="${ADAPTER_LABEL:-${MODEL_NAME}-v2-RLVR}"
+  ADAPTER_LABEL="${ADAPTER_LABEL:-${MODEL_NAME}-v2-RLVR}${TAG}"
 
   for split in ${SPLITS}; do
     sval="$(seed_for_split "${split}")"
@@ -163,7 +169,7 @@ if [[ -n "${ADAPTER_PATH:-}" ]]; then
       --model-path "${MODEL_LOCAL_DIR}" --adapter-path "${ADAPTER_PATH}" \
       --split "${split}" --tier "${TIER}" \
       --label "${ADAPTER_LABEL}" --draws "${DRAWS}" --temperature "${TEMP}" \
-      --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
+      --max-new-tokens "${MAX_NEW_TOKENS}" ${REASONING_FLAG} --seed "${sval}" --workers "${WORKERS}" \
       --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${ADAPTER_LABEL}.jsonl"
   done
 
@@ -179,7 +185,7 @@ if [[ -n "${ADAPTER_PATH:-}" ]]; then
         --model-path "${MODEL_LOCAL_DIR}" --adapter-path "${ADAPTER_PATH}" \
         --split "${ABLATION_SPLIT}" --tier "${TIER}" --ablation "${cond}" \
         --label "${ADAPTER_LABEL}-${cond}" --draws "${DRAWS}" --temperature "${TEMP}" \
-        --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
+        --max-new-tokens "${MAX_NEW_TOKENS}" ${REASONING_FLAG} --seed "${sval}" --workers "${WORKERS}" \
         --out-jsonl "${out_f}"
       ABL_ARGS+=(--model-jsonl "${cond}=${out_f}")
     done
