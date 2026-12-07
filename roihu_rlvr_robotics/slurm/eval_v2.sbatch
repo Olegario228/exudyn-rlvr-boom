@@ -124,12 +124,12 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
         --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \
         --out-jsonl "${OUT_DIR}/eval_${split}_${TIER}_${mname}-greedy.jsonl"
 
-      # 3. 3-shot train-only demonstrations (8192 context)
+      # 3. 3-shot train-only demonstrations (12288 context: 3 demos + ticket is ~8.3k tokens)
       if [[ "${INCLUDE_3SHOT:-1}" == "1" ]]; then
         echo "--- ${mname} [3-shot] on ${split} ---"
         run_eval \
           --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
-          --vllm-max-model-len 8192 \
+          --vllm-max-model-len 12288 \
           --model-path "${mpath}" --split "${split}" --tier "${TIER}" --shots 3 \
           --label "${mname}-3shot" --draws "${DRAWS}" --temperature "${TEMP}" \
           --max-new-tokens 192 --seed "${sval}" --workers "${WORKERS}" \

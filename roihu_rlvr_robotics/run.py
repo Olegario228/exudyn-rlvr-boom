@@ -502,7 +502,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
     if args.constrained_json and args.backend != "vllm":
         raise ValueError("--constrained-json requires --backend vllm")
     if args.vllm_max_model_len is None:
-        args.vllm_max_model_len = 8192 if args.shots else 4096 if is_v2 else 2048
+        args.vllm_max_model_len = 12288 if args.shots else 4096 if is_v2 else 2048
     if args.per_family:
         if args.split != "dev":
             raise ValueError("--per-family is for the dev calibration split")
