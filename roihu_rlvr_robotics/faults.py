@@ -119,6 +119,23 @@ def _inject_dt(deployed: dict, _plant: dict, p: dict) -> None:
     deployed["i_next"] = f"clamp(i_state + err * dt * {p['factor']}, -i_lim, i_lim)"
 
 
+# Meaning of every diagnosis label and the line it lives on (rendered in every tier, identical for all tickets).
+# It defines the answer vocabulary only: no repair expressions, so medium still requires writing the fix.
+LABEL_GLOSSARY: dict[str, str] = {
+    "ff_missing": "firmware: the feedforward line (u_ff) outputs no gravity torque",
+    "ff_sign": "firmware: the feedforward line (u_ff) has the wrong sign",
+    "ff_sin_cos": "firmware: the feedforward line (u_ff) uses the wrong trigonometric function of the angle",
+    "sensor_bias": "angle sensor: readings carry a constant offset; compensate in sensor conditioning (theta_m)",
+    "sensor_units": "angle sensor: readings are in the wrong unit (constant scale factor); compensate in sensor conditioning (theta_m)",
+    "kd_sign": "firmware: the velocity (damping) term in the control law (u_unsat) has the wrong sign",
+    "windup_gain": "firmware: the integrator update (i_next) has no anti-windup hold or limit and integrates with excess gain",
+    "integrator_dt": "firmware: the integrator update (i_next) uses a wrong time step",
+    "actuator_gain": "actuator: delivers only a fraction of the commanded torque; compensate in the actuator command (u_cmd)",
+    "motor_polarity": "actuator: motor wiring is reversed (torque opposes the command); compensate in the actuator command (u_cmd)",
+    "cmd_unclamped": "firmware: the actuator command line (u_cmd) does not limit the command to the drive rating",
+}
+
+
 FAULTS: dict[str, FaultSpec] = {
     f.name: f
     for f in (

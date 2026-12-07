@@ -169,7 +169,23 @@ def summarize_v2_eval(label: str, records: list[dict], tickets: dict[str, dict],
     }
 
 
-def _write_v2_leaderboard(out: Path, split: str, tier: str, rows: list[dict]) -> None:
+def constant_answer_floor(tickets: dict[str, dict]) -> dict[str, Any]:
+    """Largest share of tickets one fixed answer can pass.
+
+    Every repair bin (a single fault class, or a pair of classes) has one fixed reference repair that passes all of
+    its tickets, so the largest bin share is the score of the best constant answer: the task's chance level.
+    """
+    from . import faults as F
+
+    bins: dict[str, int] = {}
+    for tk in tickets.values():
+        key = "+".join(sorted(F.bin_of(label) for label in tk["fault_labels"]))
+        bins[key] = bins.get(key, 0) + 1
+    best = max(bins, key=lambda k: (bins[k], k)) if bins else None
+    return {"share": (bins[best] / len(tickets)) if best else 0.0, "repair_bin": best, "n_bins": len(bins)}
+
+
+def _write_v2_leaderboard(out: Path, split: str, tier: str, rows: list[dict], floor: dict | None = None) -> None:
     def pct(number):
         return "—" if number is None else f"{100 * number:.1f}%"
 
@@ -184,6 +200,12 @@ def _write_v2_leaderboard(out: Path, split: str, tier: str, rows: list[dict]) ->
     ]
     for row in rows:
         lines.append("| " + " | ".join([row["label"], *summary_cells(row)]) + " |")
+    if floor:
+        lines += [
+            "",
+            f"Chance floor: one fixed answer (the repair of bin `{floor['repair_bin']}`) passes {pct(floor['share'])} of "
+            f"these tickets ({floor['n_bins']} repair bins). Pass@1 at or below this level shows no diagnosis skill.",
+        ]
     for row in rows:
         lines += [
             "", f"## {row['label']}", "",
@@ -292,7 +314,8 @@ def build_benchmark_leaderboard(
 
     if is_v2:
         rows.sort(key=lambda r: (-(r["macro_pass_at_1"] or 0.0), r["label"]))
-        payload = {"split": split, "tier": tier, "n_tickets": len(tickets), "models": rows}
+        floor = constant_answer_floor(tickets)
+        payload = {"split": split, "tier": tier, "n_tickets": len(tickets), "constant_answer_floor": floor, "models": rows}
         if seed_groups:
             by_label = {row["label"]: row for row in rows}
             groups = {}
@@ -310,7 +333,7 @@ def build_benchmark_leaderboard(
                         metrics[key] = {"mean": float(np.mean(values)), "sd": float(np.std(values, ddof=1))}
                 groups[name] = {"labels": labels, "metrics": metrics}
             payload["seed_groups"] = groups
-        _write_v2_leaderboard(out, split, tier, rows)
+        _write_v2_leaderboard(out, split, tier, rows, floor)
         if seed_groups:
             with (out / "leaderboard.md").open("a", encoding="utf-8") as file:
                 file.write("\n## Across training seeds\n\n")

@@ -97,3 +97,16 @@ def test_split_counts_scale():
     full = T.split_counts(1.0)
     assert full["train"] == 5000 and full["test_unseen_combo"] == 300 and full["private_test"] == 400
     assert all(v >= 4 for v in T.split_counts(0.001).values())
+
+
+@pytest.mark.parametrize("split", T.SPLITS_V2)
+def test_constant_answer_floor_is_the_largest_repair_bin_and_at_most_ten_percent(split):
+    """Each repair bin has one fixed reference repair, so the best constant answer scores the largest bin share.
+    The leaderboard prints it as the chance floor (3B greedy scored exactly this by always restoring u_ff)."""
+    from roihu_rlvr_robotics.benchmark import constant_answer_floor
+
+    tickets = {i: {"fault_labels": fs} for i, fs in enumerate(_draws(split, T.FULL_COUNTS[split]))}
+    floor = constant_answer_floor(tickets)
+    share = Counter("+".join(sorted(map(F.bin_of, fs))) for fs in (t["fault_labels"] for t in tickets.values()))
+    assert floor["share"] == max(share.values()) / len(tickets) <= 0.10
+    assert floor["n_bins"] == len(share)

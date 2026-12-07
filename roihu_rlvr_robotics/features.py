@@ -254,28 +254,35 @@ def _sym_float(x: float, nd: int = 3) -> str:
 
 def render_feature_block(plant: PlantParams, consts: dict, feat: dict, cal: dict, tau_max: float) -> str:
     """Human/LLM readable feature block (identical template for every ticket)."""
+    # After a safety stop the "steady-state" quantities describe the abort instant, not a settled hold: hide them.
+    aborted = bool(feat.get("violation"))
+    sse = "n/a (run stopped)" if aborted else f"{_sym_float(feat['steady_state_error'])} rad"
+    hold = "n/a (run stopped)" if aborted else f"{feat['holding_torque_meas']:.2f} Nm"
     lines = [
         "Diagnostic features (computed from the run above):",
-        f"  steady_state_error={_sym_float(feat['steady_state_error'])} rad   "
-        f"holding_torque_meas={feat['holding_torque_meas']:.2f} Nm   "
+        f"  steady_state_error={sse}   holding_torque_meas={hold}   "
         f"feedforward_cmd={feat['feedforward_cmd']:.2f} Nm (design value at the final target: {feat['feedforward_design']:.2f} Nm)",
         f"  overshoot={feat['overshoot_pct']:.0f}%   saturation_time={feat['saturation_time']:.2f} s   "
         f"max_|omega|={feat['max_abs_omega']:.2f} rad/s   oscillation_count={feat['oscillation_count']}   "
         f"peak_|u_applied|={feat['peak_u_applied']:.1f} Nm (tau_max={tau_max:g})",
         f"  integrator_peak={feat['integrator_peak_torque']:.2f} Nm (authority limit ki*i_lim={consts['ki'] * consts['i_lim']:.2f} Nm)   "
-        f"sensor_minus_reference_encoder={_sym_float(feat['sensor_minus_true'])} rad (end of run)",
+        f"sensor reading minus reference encoder: {_sym_float(feat['sensor_minus_true'])} rad (end of run)",
     ]
-    if feat.get("violation"):
+    if aborted:
         lines.append(f"  run ended early: {feat['violation']} at t={feat['t_end']:.2f} s")
     if "probe_ff" in feat:
+        # Every probe is shown next to what the design listing produces for the same input.
+        design_unsat = feat["probe_ff_expected"] + consts["kp"] * 4.0
+        design_cmd = max(-tau_max, min(tau_max, design_unsat))
         lines += [
             "Drive-disconnected firmware replay (fresh controller each tick, synthetic theta_raw=0.35):",
             f"  target=0.45, omega=0: feedforward={feat['probe_ff']:+.3f} Nm "
             f"(design {feat['probe_ff_expected']:+.3f}), next integrator={feat['probe_integral']:+.5f} rad·s "
             f"(design {feat['probe_integral_expected']:+.5f})",
-            f"  same input with omega=+1 rad/s: unsaturated torque changes by {feat['probe_velocity_delta']:+.3f} Nm",
-            f"  target=4.35, omega=0: unsaturated torque={feat['probe_unsat']:+.3f} Nm, "
-            f"commanded torque={feat['probe_command']:+.3f} Nm",
+            f"  same input with omega=+1 rad/s: unsaturated torque changes by {feat['probe_velocity_delta']:+.3f} Nm "
+            f"(design {-consts['kd']:+.3f})",
+            f"  target=4.35, omega=0: unsaturated torque={feat['probe_unsat']:+.3f} Nm (design {design_unsat:+.3f}), "
+            f"commanded torque={feat['probe_command']:+.3f} Nm (design {design_cmd:+.3f})",
         ]
     lines += [
         "Calibration episode (measured on this rig, noise-free):",
@@ -287,10 +294,13 @@ def render_feature_block(plant: PlantParams, consts: dict, feat: dict, cal: dict
     return "\n".join(lines)
 
 
+TRACE_HEADER = "  t(s)  | target | ref encoder (rad) | sensor (raw) | omega(rad/s) | u_applied(Nm) | u_ff(Nm)"
+
+
 def render_trace_rows(diag: dict, n_rows: int = 12) -> str:
     tr = diag["trace"]
     n = len(tr["t"])
-    head = "  t(s)  | target | theta_ref_encoder | theta_sensor | omega(rad/s) | u_applied(Nm) | u_ff(Nm)"
+    head = TRACE_HEADER
     if n == 0:
         return head + "\n  (no samples: the run ended at the first control tick)"
     idxs = sorted({int(round(i * (n - 1) / max(1, n_rows - 1))) for i in range(n_rows)})

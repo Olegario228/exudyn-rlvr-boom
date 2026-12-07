@@ -15,8 +15,9 @@ def _text(raw: dict, tier: str) -> str:
 
 
 def _strip_label_blocks(text: str) -> str:
-    """Remove the two places where label names legitimately appear (label list, easy-tier cookbook)."""
+    """Remove the places where label names legitimately appear (label list, glossary, easy-tier cookbook)."""
     text = re.sub(r"Fault labels \(choose one.*\n", "", text)
+    text = re.sub(r"Label meanings:\n(  - .*\n)+", "", text)
     text = re.sub(r"Known fault labels and their repairs.*?\n\n", "", text, flags=re.S)
     return text
 
@@ -94,3 +95,30 @@ def test_symptom_text_is_not_one_to_one_with_family(v2_sample):
     mi = sum(c / n * math.log((c / n) / ((ps[s] / n) * (pf[f] / n))) for (s, f), c in pj.items())
     h_f = -sum(c / n * math.log(c / n) for c in pf.values())
     assert mi / h_f < 0.85
+
+
+def test_glossary_defines_every_label_identically_and_without_repairs(v2_sample):
+    """Labels are the answer vocabulary, so every tier defines them; definitions never carry a repair expression."""
+    blocks = set()
+    for raw in v2_sample.values():
+        text = _text(raw, "medium")
+        m = re.search(r"Label meanings:\n((?:  - .*\n)+)", text)
+        assert m
+        blocks.add(m.group(1))
+        assert [ln.split(":")[0].strip(" -") for ln in m.group(1).splitlines()] == list(F.LABELS)
+        for token in ("k_act_est", "deg2rad", "rest_reading", "rest_true", "clamp(", "cos(", "err * dt", "=", "Repair"):
+            assert token not in m.group(1), token
+    assert len(blocks) == 1
+
+
+def test_replay_reports_design_value_for_every_probe_and_hides_aborted_hold(v2_sample):
+    saw_abort = False
+    for raw in v2_sample.values():
+        text = _text(raw, "medium")
+        replay = re.search(r"firmware replay.*?\n((?:  .*\n)+)", text).group(1).splitlines()
+        assert replay and all("(design" in ln for ln in replay), replay
+        if raw["features"].get("violation"):
+            saw_abort = True
+            assert "steady_state_error=n/a" in text and "holding_torque_meas=n/a" in text
+        assert "theta_ref_encoder" not in text and "sensor_minus_reference_encoder" not in text
+    assert saw_abort

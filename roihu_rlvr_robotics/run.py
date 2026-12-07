@@ -20,6 +20,7 @@ from .plant import exudyn_version
 from .policy import HFLoRAPolicy, MockPolicy, SampledCompletion, VLLMLoRAPolicy
 from .report import generate_comparison_report, load_jsonl
 from .tasks import load_split, manifest_sha256, render_prompt, write_manifests
+from .tasks_v2 import PROMPT_VERSION as PROMPT_VERSION_V2
 from .train import TrainConfig, group_advantages, run_training
 
 
@@ -123,6 +124,7 @@ def evaluate_split(
             "seed": base_seed, "draws": draws_per_ticket,
             "tickets": [t["ticket_id"] for t in tickets],
             "shots": demonstrations,
+            "prompt_version": PROMPT_VERSION_V2,
         }
         protocol_id = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()[:16]
         if any(r.get("protocol_id") != protocol_id for r in existing):

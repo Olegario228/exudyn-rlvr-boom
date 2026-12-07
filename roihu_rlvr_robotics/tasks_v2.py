@@ -30,6 +30,7 @@ from .features import (
     compute_features,
     controller_probes,
     evidence_visible,
+    TRACE_HEADER,
     render_feature_block,
     render_trace_rows,
     run_calibration,
@@ -120,7 +121,9 @@ def sample_fault_set(split: str, idx: int, retry: int = 0) -> list[str]:
     if split in UNSEEN_COMBO_SPLITS:
         single, pos = False, idx
     else:
-        # Six single-repair bins and four pair-repair bins comprise one seen block.
+        # Six single-repair bins and four pair-repair bins comprise one seen block: every repair bin is exactly 10%
+        # of a split. Each bin has one fixed reference repair, so 10% is the chance floor of a constant answer
+        # (reported as such on the leaderboard); with only 10 bins no other mix lowers the largest bin share.
         block_size, singles = (8, 1) if split == "test_unseen_family" else (10, 6)
         block, offset = divmod(idx, block_size)
         slot = _shuffled_indices(block_size, "kind", split, block)[offset]
@@ -445,11 +448,24 @@ def oracle_cross_check(raw: dict, *, tol_iae: float = 0.05) -> bool:
 # ----------------------------------------------------------------------------------------------
 # Instantiation, prompt
 # ----------------------------------------------------------------------------------------------
+# Bumped whenever prompt wording changes; part of the eval protocol id so results of different prompts never mix.
+# 2: label glossary, explicit patch semantics, design values for every replay probe, n/a hold features after a stop.
+PROMPT_VERSION = 2
+LEGACY_TRACE_HEADER ="  t(s)  | target | theta_ref_encoder | theta_sensor | omega(rad/s) | u_applied(Nm) | u_ff(Nm)"
+
+
 def instantiate_v2(raw: dict, tier: str) -> dict:
     if tier not in TIERS_V2:
         raise ValueError(f"unknown v2 tier '{tier}', expected one of {TIERS_V2}")
     tk = dict(raw)
     tk["tier"] = tier
+    # Evidence text is re-rendered from the stored measurements, so prompt-wording fixes apply to existing
+    # manifests without rebuilding them (same tickets, same grading; only the presentation changes).
+    if "diagnostic_features" in tk and "features" in tk and "calibration" in tk:
+        tk["diagnostic_features"] = render_feature_block(
+            None, tk["controller_consts"], tk["features"], tk["calibration"], tk["plant"]["tau_max"])
+    if "diagnostic_trace" in tk:
+        tk["diagnostic_trace"] = tk["diagnostic_trace"].replace(LEGACY_TRACE_HEADER, TRACE_HEADER)
     return tk
 
 
@@ -460,6 +476,10 @@ def _cookbook() -> str:
         (line, expr), = spec.reference({"k": 1.0}).items()
         lines.append(f"  - {name}: {spec.description}. Repair: {line} = {expr}")
     return "\n".join(lines)
+
+
+def _glossary() -> str:
+    return "Label meanings:\n" + "\n".join(f"  - {name}: {F.LABEL_GLOSSARY[name]}" for name in F.LABELS)
 
 
 def render_prompt_v2(ticket: dict) -> list[dict[str, str]]:
@@ -483,6 +503,9 @@ def render_prompt_v2(ticket: dict) -> list[dict[str, str]]:
         "Use the diagnostic evidence to decide what is wrong. Reply with ONLY one JSON object "
         '{"diagnosis": [<one or two fault labels>], "patch": {<line>: <expression>, ...}}. '
         "`patch` contains only the lines you overwrite on the deployed controller (it may be {}); every other line stays as deployed. "
+        "The deployed code is not shown. Each patch value REPLACES the whole right-hand side of that line: to undo a firmware "
+        "deviation, write the line's correct expression (not a correction relative to it); a sensor or actuator defect is "
+        "compensated in software on its line using the calibration symbols. "
         "Only overwrite lines needed to repair the injected defects. Rewriting unaffected lines fails the patch check. "
         "No prose and no markdown."
     )
@@ -513,8 +536,11 @@ def render_prompt_v2(ticket: dict) -> list[dict[str, str]]:
         f"Design listing (executed in this order each tick; after the tick i_state := i_next and u_prev := clamp(u_cmd, -tau_max, tau_max)):\n"
         f"{listing}\n\n"
         f"{_diagnostic_text(ticket)}\n"
+        f"(Everything in the diagnostic and calibration sections is a bench measurement for you to read; "
+        f"only the variables and calibration symbols listed above exist inside the controller.)\n"
         f"{easy_block}\n"
         f"Fault labels (choose one, or two if you find two faults): {labels}\n"
+        f"{_glossary()}\n"
         f"{ALLOWED_EXPR_SPEC}\n"
         f"Patch keys must be bare variable names from: {', '.join(ticket['patch_keys'])} (NOT full `name = expr` lines), "
         f"and each value must be the right-hand-side scalar expression only (using ONLY the listed available variables).\n"
