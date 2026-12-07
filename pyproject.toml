@@ -27,5 +27,8 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["roihu_rlvr_robotics*"]
 
+[tool.setuptools.package-data]
+roihu_rlvr_robotics = ["manifests/*.jsonl", "manifests/*.json"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]

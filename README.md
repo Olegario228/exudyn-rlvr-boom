@@ -102,12 +102,12 @@ The manifests in [`roihu_rlvr_robotics/manifests/`](roihu_rlvr_robotics/manifest
 | Iterations × groups × group size | 80 × 2 × 8 | 200 × 2 × 16 |
 | Optimizer updates applied | 80 | 115 (equal-reward groups skipped) |
 | LoRA | r = 8, α = 16, attention projections, lr 2e-5 | same |
-| KL penalty coefficient | not recorded in the copied logs | β = 0.02 |
+| KL penalty coefficient | β = 0 (inferred: logged KL is exactly 0.0 on all 80 updates) | β = 0.02 |
 | Training wall time (1× GH200) | 3.1 min | 10.8 min |
 
 The two runs differ in model size, prompt tier and sampling budget at the same time, so they are **not** a controlled comparison of 3B vs 7B.
 
-**Evaluation protocol.** Every policy is evaluated on the frozen test (12 tickets) and stress (4 tickets) splits with 8 sampled attempts per ticket, temperature 1.0, top-p 1.0, a 192-token limit and fixed seeds. pass@1 is the macro average over tickets. Intervals are 95% percentile bootstraps over tickets. The run-2 checkpoints at iterations 50, 100, 150 and 200 were evaluated after training, to draw the learning curve. The final adapter was fixed in advance, and test and stress rewards were never used in any update. The prompts contain only allow-listed fields: hidden scenarios and reference patches are never shown to the model, and training uses the 24 train tickets only. Base models and adapters are evaluated with the same seeds, decoding settings and grader version.
+**Evaluation protocol.** Every policy is evaluated on the frozen test (12 tickets) and stress (4 tickets) splits with 8 sampled attempts per ticket, temperature 1.0, top-p 1.0, a 192-token limit and fixed seeds. Seeds are fixed, but results are not bit-reproducible between jobs: the same 7B base model and seed scored 12/96 on test / easy in the benchmark job and 10/96 in run 2, which used different vLLM engine settings. pass@1 is the macro average over tickets. Intervals are 95% percentile bootstraps over tickets. The run-2 checkpoints at iterations 50, 100, 150 and 200 were evaluated after training, to draw the learning curve. The final adapter was fixed in advance, and test and stress rewards were never used in any update. The prompts contain only allow-listed fields: hidden scenarios and reference patches are never shown to the model, and training uses the 24 train tickets only. Base models and adapters are evaluated with the same seeds, decoding settings and grader version.
 
 ---
 

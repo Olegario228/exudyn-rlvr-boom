@@ -38,6 +38,20 @@ def load_jsonl(path: str | Path) -> list[dict]:
     return out
 
 
+def validate_eval_records(records: list[dict], split: str, tier: str, tickets_by_id: dict[str, dict], source: str | Path) -> None:
+    """Refuse to report rows from another split/tier/manifest, or duplicated attempt_ids."""
+    seen: set = set()
+    for r in records:
+        for key, want in (("split", split), ("tier", tier)):
+            if r.get(key) != want:
+                raise ValueError(f"{source}: row {r.get('attempt_id')!r} has {key}={r.get(key)!r}, but {key}={want!r} is being reported")
+        if r.get("ticket_id") not in tickets_by_id:
+            raise ValueError(f"{source}: row {r.get('attempt_id')!r} has ticket_id={r.get('ticket_id')!r}, not in the {split} manifest")
+        if r.get("attempt_id") in seen:
+            raise ValueError(f"{source}: duplicate attempt_id {r.get('attempt_id')!r}")
+        seen.add(r.get("attempt_id"))
+
+
 def wilson_ci(c: int, n: int, z: float = 1.96) -> tuple[float, float]:
     if n == 0:
         return (0.0, 1.0)
@@ -302,7 +316,7 @@ def export_verified_train_dataset(
                 "grader_hash": r.get("grader_hash"),
                 "manifest_hash": r.get("manifest_hash"),
             }
-            f.write(json.dumps(export_row) + "\n")
+            f.write(json.dumps(export_row, allow_nan=False) + "\n")
             written += 1
     return written
 
@@ -325,11 +339,22 @@ def generate_comparison_report(
     base_recs = load_jsonl(base_eval_path)
     adapt_recs = load_jsonl(adapt_eval_path)
     tickets = {tk["ticket_id"]: tk for tk in load_split(manifest_dir, split, tier)}
+    validate_eval_records(base_recs, split, tier, tickets, base_eval_path)
+    validate_eval_records(adapt_recs, split, tier, tickets, adapt_eval_path)
 
     b_sum = _summarize_records(base_recs)
     a_sum = _summarize_records(adapt_recs)
 
     all_tids = sorted(tickets.keys())
+    # Macro pass@1 averages tickets with graded draws only (same rule as benchmark.py); count the others.
+    for s_ in (b_sum, a_sum):
+        s_["n_tickets_without_graded"] = sum(1 for t in all_tids if t not in s_["per_ticket"])
+
+    def _macro_cell(s_: dict) -> str:
+        if not s_["n_tickets_without_graded"]:
+            return f"{s_['macro_pass_at_1']:.3f}"
+        return f"{s_['macro_pass_at_1']:.3f} (incomplete: {s_['n_tickets_without_graded']}/{len(all_tids)} tickets without graded draws)"
+
     incomplete_warnings = []
     b_arrs: dict[str, np.ndarray] = {}
     a_arrs: dict[str, np.ndarray] = {}
@@ -425,7 +450,7 @@ def generate_comparison_report(
         "",
         "| metric | base | adapter | paired delta |",
         "|---|---:|---:|---:|",
-        f"| Macro sampled pass@1 | {b_sum['macro_pass_at_1']:.3f} | {a_sum['macro_pass_at_1']:.3f} | {macro_delta:+.3f} [95% hier. bootstrap: {macro_lo:+.3f}, {macro_hi:+.3f}] |",
+        f"| Macro sampled pass@1 | {_macro_cell(b_sum)} | {_macro_cell(a_sum)} | {macro_delta:+.3f} [95% hier. bootstrap: {macro_lo:+.3f}, {macro_hi:+.3f}] |",
         f"| Total passes / graded | {b_sum['n_passed']}/{b_sum['n_graded']} | {a_sum['n_passed']}/{a_sum['n_graded']} | {a_sum['n_passed'] - b_sum['n_passed']:+d} |",
         f"| Hard safety violations / graded | {b_sum['n_hard_violations']}/{b_sum['n_graded']} ({b_sum['hard_violation_rate']:.1%}) | {a_sum['n_hard_violations']}/{a_sum['n_graded']} ({a_sum['hard_violation_rate']:.1%}) | {a_sum['hard_violation_rate'] - b_sum['hard_violation_rate']:+.1%} |",
         f"| Outstanding infra errors (excluded) | {b_sum['n_infra_errors']} | {a_sum['n_infra_errors']} | |",

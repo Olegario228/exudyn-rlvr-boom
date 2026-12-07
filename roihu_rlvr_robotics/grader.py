@@ -17,7 +17,7 @@ import multiprocessing as mp
 import os
 import re
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Optional
 
@@ -95,7 +95,8 @@ class BoundedExpr:
             raise PatchParseError("expr_error", f"expression empty or exceeds {MAX_EXPR_CHARS} chars")
         try:
             tree = ast.parse(src, mode="eval")
-        except (SyntaxError, RecursionError, MemoryError) as exc:
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+            # ValueError includes UnicodeEncodeError for lone surrogates decoded from JSON escapes.
             raise PatchParseError("expr_error", f"syntax error: {type(exc).__name__}") from exc
 
         node_count = 0
@@ -113,7 +114,10 @@ class BoundedExpr:
             elif isinstance(node, ast.Constant):
                 if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
                     raise PatchParseError("expr_error", "only finite numeric constants are allowed")
-                v = float(node.value)
+                try:
+                    v = float(node.value)
+                except OverflowError as exc:
+                    raise PatchParseError("expr_error", "constant out of bounds or nonfinite") from exc
                 if not math.isfinite(v) or abs(v) > MAX_CONST_ABS:
                     raise PatchParseError("expr_error", "constant out of bounds or nonfinite")
             elif isinstance(node, ast.Name):
@@ -530,11 +534,14 @@ class GraderPool:
     """Persistent spawn-based CPU grading pool with retries and infra_error isolation.
 
     Keeping workers persistent with `spawn` avoids forking after CUDA initialization on Roihu.
+    With workers > 1, a batch that has not finished after `item_timeout_s * ceil(items / workers)`
+    seconds turns its unfinished items into infra errors and restarts the pool (killing hung workers).
     """
 
-    def __init__(self, workers: int = 4, max_retries: int = 1):
+    def __init__(self, workers: int = 4, max_retries: int = 1, item_timeout_s: float = 300.0):
         self.workers = max(1, int(workers))
         self.max_retries = max(0, int(max_retries))
+        self.item_timeout_s = float(item_timeout_s)
         self._executor: Optional[ProcessPoolExecutor] = None
 
     def __enter__(self) -> "GraderPool":
@@ -556,6 +563,12 @@ class GraderPool:
             self._executor = None
 
     def _restart_pool(self) -> None:
+        if self._executor is not None:
+            # Kill workers first so a hung (timed-out) job cannot block shutdown(wait=True).
+            for proc in list((getattr(self._executor, "_processes", None) or {}).values()):
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=10)
         self.close()
         if self.workers > 1:
             ctx = mp.get_context("spawn")
@@ -618,10 +631,15 @@ class GraderPool:
                                 episodes=[],
                                 error=f"{type(exc).__name__}: {exc}"[:200],
                             ).to_dict()
-                for fut in as_completed(fut_to_idx):
+                batch_timeout = self.item_timeout_s * -(-len(fut_to_idx) // self.workers)
+                _, not_done = wait(fut_to_idx, timeout=batch_timeout)
+                for fut in fut_to_idx:
                     idx = fut_to_idx[fut]
                     _, _, term = items[idx]
                     try:
+                        if fut in not_done:
+                            # Hung worker: handled like a crash (retry, else infra_error; pool restarted).
+                            raise TimeoutError(f"grading not finished after {batch_timeout:.0f} s")
                         _, res = fut.result()
                         if res.get("status") == "infra_error" and attempt < self.max_retries:
                             next_pending.append(idx)
@@ -644,7 +662,7 @@ class GraderPool:
                                 episodes=[],
                                 error=f"{type(exc).__name__}: {exc}"[:200],
                             ).to_dict()
-                if pool_broken and next_pending:
+                if pool_broken:
                     self._restart_pool()
             pending = next_pending
 

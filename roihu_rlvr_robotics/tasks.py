@@ -626,13 +626,13 @@ def write_manifests(manifest_dir: str | Path, *, validate: bool = True) -> dict[
     for split_name, items in splits.items():
         path = mdir / f"{split_name}.jsonl"
         payload = "".join(json.dumps(it, sort_keys=True) + "\n" for it in items)
-        path.write_text(payload, encoding="utf-8")
+        path.write_bytes(payload.encode("utf-8"))  # exact LF bytes that are hashed (no CRLF on Windows)
         hashes[split_name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
     meta = {
         "counts": {k: len(v) for k, v in splits.items()},
         "sha256": hashes,
     }
-    (mdir / "manifest_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    (mdir / "manifest_meta.json").write_bytes((json.dumps(meta, indent=2) + "\n").encode("utf-8"))
     return hashes
 
 

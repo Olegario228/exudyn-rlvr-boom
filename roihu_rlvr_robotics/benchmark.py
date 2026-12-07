@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from .report import load_jsonl
+from .report import load_jsonl, validate_eval_records
 from .tasks import load_split
 
 
@@ -68,8 +68,10 @@ def summarize_model_eval(
     for tid in all_tids:
         recs = by_tid.get(tid, [])
         n = len(recs)
+        if n == 0:
+            continue  # no graded draws: excluded from the macro (same rule as report.py), counted below
         c = sum(1 for r in recs if r.get("passed"))
-        p1 = (c / n) if n else 0.0
+        p1 = c / n
         p1_vals.append(p1)
         ft = tickets_by_id[tid]["fault_type"]
         by_fault.setdefault(ft, []).append(p1)
@@ -100,6 +102,7 @@ def summarize_model_eval(
         "n_graded": n_graded,
         "n_passed": n_pass,
         "n_infra_errors": len(infra),
+        "n_tickets_without_graded": sum(1 for t in all_tids if t not in by_tid),
         "macro_pass_at_1": macro_p1,
         "macro_pass_at_1_ci95": [p1_lo, p1_hi],
         "macro_pass_at_k": pass_k,
@@ -193,6 +196,7 @@ def build_benchmark_leaderboard(
     rows = []
     for label, path in eval_files:
         recs = load_jsonl(path)
+        validate_eval_records(recs, split, tier, tickets, path)
         rows.append(summarize_model_eval(label, recs, tickets))
 
     # Sort descending by macro pass@1, tie-break by lower hard violation rate.
@@ -221,6 +225,7 @@ def build_benchmark_leaderboard(
 
     for r in rows:
         lo, hi = r["macro_pass_at_1_ci95"]
+        incomplete = f"; INCOMPLETE: {r['n_tickets_without_graded']} tickets without graded draws" if r["n_tickets_without_graded"] else ""
         g_p1 = r["by_fault_pass_at_1"].get("gravity_hold", 0.0)
         w_p1 = r["by_fault_pass_at_1"].get("reversal_windup", 0.0)
         k_cells = " | ".join(f"{r['macro_pass_at_k'][k] * 100:.1f}%" for k in ks_present if k != "1")
@@ -229,14 +234,14 @@ def build_benchmark_leaderboard(
                 f"| **{r['label']}** | {r['macro_pass_at_1'] * 100:.1f}% [{lo * 100:.1f}, {hi * 100:.1f}] | "
                 f"{k_cells} | {g_p1 * 100:.1f}% | {w_p1 * 100:.1f}% | "
                 f"{r['hard_violation_rate'] * 100:.1f}% | {r['format_error_rate'] * 100:.1f}% | "
-                f"{r['median_tokens']:.0f} | {r['n_graded']} (infra={r['n_infra_errors']}) |"
+                f"{r['median_tokens']:.0f} | {r['n_graded']} (infra={r['n_infra_errors']}{incomplete}) |"
             )
         else:
             md.append(
                 f"| **{r['label']}** | {r['macro_pass_at_1'] * 100:.1f}% [{lo * 100:.1f}, {hi * 100:.1f}] | "
                 f"{g_p1 * 100:.1f}% | {w_p1 * 100:.1f}% | "
                 f"{r['hard_violation_rate'] * 100:.1f}% | {r['format_error_rate'] * 100:.1f}% | "
-                f"{r['median_tokens']:.0f} | {r['n_graded']} (infra={r['n_infra_errors']}) |"
+                f"{r['median_tokens']:.0f} | {r['n_graded']} (infra={r['n_infra_errors']}{incomplete}) |"
             )
 
     md += [
@@ -244,7 +249,8 @@ def build_benchmark_leaderboard(
         "![Leaderboard chart](leaderboard.svg)",
         "",
         "> **Scope:** Macro pass@1 weights every commissioning ticket equally; 95% CIs are percentile bootstraps over tickets. "
-        "Infra errors are excluded from rates and reported in the last column.",
+        "Infra errors are excluded from rates and reported in the last column; tickets without any graded draw are "
+        "excluded from the macro average and the row is marked INCOMPLETE.",
     ]
 
     (out / "leaderboard.md").write_text("\n".join(md) + "\n", encoding="utf-8")

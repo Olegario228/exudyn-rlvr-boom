@@ -166,6 +166,12 @@ def test_end_to_end_smoke_calibrate_resume_eval_report(tmp_path):
 
 
 def test_slurm_and_staging_scripts_bash_syntax():
+    try:
+        bash_ok = subprocess.run(["bash", "-c", "exit 0"], capture_output=True).returncode == 0
+    except OSError:
+        bash_ok = False
+    if not bash_ok:
+        pytest.skip("no working bash available (e.g. Windows WSL stub)")
     slurm_dir = PKG_ROOT / "slurm"
     for fname in (
         "stage_roihu_gpu.sh",

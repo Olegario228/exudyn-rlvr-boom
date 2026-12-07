@@ -212,7 +212,7 @@ class EpisodeMetrics:
     settle_time: Optional[float]
     final_angle_error: float
     final_abs_omega: float
-    iae: float
+    iae: Optional[float]                # None when the episode ended early (violation / no ticks)
     iae_idle: float
     tracking_improvement: float
     sat_frac: float
@@ -274,7 +274,7 @@ def _finalize_metrics(
         else:
             impr = float(np.clip(1.0 - final_err / max(sc.angle_tol * 5.0, 1e-3), 0.0, 1.0))
     else:
-        iae = float("inf")
+        iae = None
         st = None
         passed = False
         final_err = float(abs(last_theta - target_final))

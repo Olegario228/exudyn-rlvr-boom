@@ -21,6 +21,9 @@ from .report import generate_comparison_report, load_jsonl
 from .tasks import load_split, manifest_sha256, render_prompt, write_manifests
 from .train import TrainConfig, group_advantages, run_training
 
+# Shipped manifests, resolved relative to the installed package (not the current working directory).
+DEFAULT_MANIFEST_DIR = str(Path(__file__).resolve().parent / "manifests")
+
 
 def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter_path: Optional[str] = None) -> Any:
     if args.backend == "mock":
@@ -79,11 +82,31 @@ def evaluate_split(
     workers: int = 4,
     max_retries: int = 1,
 ) -> dict[str, Any]:
-    """Idempotent frozen-harness evaluation: skips attempt_ids already present on disk."""
+    """Idempotent frozen-harness evaluation: skips attempt_ids already graded on disk, re-attempts infra errors."""
     out_p = Path(out_jsonl)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     existing = load_jsonl(out_p)
-    seen_ids = {r["attempt_id"] for r in existing if "attempt_id" in r}
+    decoding = {"temperature": temperature, "top_p": 1.0, "top_k": 0, "max_new_tokens": max_new_tokens}
+    latest = {r["attempt_id"]: r for r in existing if "attempt_id" in r}
+    for t_idx, tk in enumerate(tickets):
+        expected = {
+            "split": tk["split"],
+            "tier": tk["tier"],
+            "seed": int(base_seed + t_idx * 1009 + 7),
+            "model_id": model_id,
+            "manifest_hash": manifest_hash,
+            "decoding": decoding,
+        }
+        for d in range(draws_per_ticket):
+            old = latest.get(f"eval:{checkpoint_label}:{tk['ticket_id']}:d{d:02d}")
+            bad = [k for k, v in expected.items() if old is not None and old.get(k) != v]
+            if bad:
+                raise ValueError(
+                    f"{out_p} already holds {old['attempt_id']} with different {', '.join(bad)} "
+                    f"({', '.join(f'{k}={old.get(k)!r} vs {expected[k]!r}' for k in bad)}); "
+                    "choose a new output path (--out-jsonl) or checkpoint label for these settings"
+                )
+    seen_ids = {aid for aid, r in latest.items() if r.get("status") != "infra_error"}
     g_hash = grader_code_hash()
     t0 = time.monotonic()
     new_written = 0
@@ -146,12 +169,7 @@ def evaluate_split(
                     "grader_version": GRADER_VERSION,
                     "grader_hash": g_hash,
                     "manifest_hash": manifest_hash,
-                    "decoding": {
-                        "temperature": temperature,
-                        "top_p": 1.0,
-                        "top_k": 0,
-                        "max_new_tokens": max_new_tokens,
-                    },
+                    "decoding": decoding,
                     "raw_completion": c.text,
                     "n_completion_tokens": len(c.completion_ids),
                     "termination": c.termination,
@@ -165,13 +183,20 @@ def evaluate_split(
                     "episodes": gres["episodes"],
                     "error": gres.get("error"),
                 }
-                lines.append(json.dumps(rec) + "\n")
+                lines.append(json.dumps(rec, allow_nan=False) + "\n")
                 seen_ids.add(attempt_id)
                 new_written += 1
             with open(out_p, "a", encoding="utf-8") as f:
                 f.writelines(lines)
 
+    # Keep one record per attempt_id (the latest), so re-attempted infra errors are not counted twice.
     all_recs = load_jsonl(out_p)
+    dedup = list({r.get("attempt_id", i): r for i, r in enumerate(all_recs)}.values())
+    if len(dedup) != len(all_recs):
+        tmp_p = out_p.with_name(out_p.name + ".tmp")
+        tmp_p.write_text("".join(json.dumps(r) + "\n" for r in dedup), encoding="utf-8")  # existing rows as loaded
+        os.replace(tmp_p, out_p)
+        all_recs = dedup
     graded = [r for r in all_recs if r.get("status") == "graded"]
     n_pass = sum(1 for r in graded if r.get("passed"))
     return {
@@ -452,12 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_bm = sub.add_parser("build-manifests", help="Generate and validate train/dev/test/stress manifests")
-    p_bm.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
+    p_bm.add_argument("--manifest-dir", default=DEFAULT_MANIFEST_DIR)
     p_bm.add_argument("--skip-validate", action="store_true")
     p_bm.set_defaults(func=cmd_build_manifests)
 
     def add_common(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
+        sp.add_argument("--manifest-dir", default=DEFAULT_MANIFEST_DIR)
         sp.add_argument("--backend", choices=("hf", "vllm", "mock"), default="hf")
         sp.add_argument("--vllm-gpu-mem", type=float, default=None)
         sp.add_argument("--vllm-max-model-len", type=int, default=2048)
@@ -523,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.set_defaults(func=cmd_eval)
 
     p_rp = sub.add_parser("report", help="Generate Markdown report, SVG matched trace, and train export")
-    p_rp.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
+    p_rp.add_argument("--manifest-dir", default=DEFAULT_MANIFEST_DIR)
     p_rp.add_argument("--split", choices=("dev", "test", "stress"), default="test")
     p_rp.add_argument("--tier", default="medium")
     p_rp.add_argument("--base-jsonl", required=True)
@@ -534,7 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.set_defaults(func=cmd_report)
 
     p_bs = sub.add_parser("benchmark-summary", help="Aggregate multiple model eval JSONLs into a leaderboard + SVG")
-    p_bs.add_argument("--manifest-dir", default="roihu_rlvr_robotics/manifests")
+    p_bs.add_argument("--manifest-dir", default=DEFAULT_MANIFEST_DIR)
     p_bs.add_argument("--split", choices=("dev", "test", "stress"), default="test")
     p_bs.add_argument("--tier", default="easy")
     p_bs.add_argument("--results-dir", default=None, help="Directory containing eval_<split>_<tier>_<label>.jsonl files")
