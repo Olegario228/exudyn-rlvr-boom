@@ -186,7 +186,7 @@ def test_truncation_divzero_absurd_command_and_safe_failure_cap():
     assert trunc.reward == 0.0 and not trunc.passed and trunc.failure_category == "truncated"
 
     # Division by zero at runtime -> hard violation (reward 0).
-    div0 = grade_ticket_completion(json.dumps({"i_next": "1.0 / (theta - theta)", "u_cmd": "u_unsat"}), tk)
+    div0 = grade_ticket_completion(json.dumps({"i_next": "1.0 / (err - err)", "u_cmd": "clamp(u_unsat, -tau_max, tau_max)"}), tk)
     assert div0.reward == 0.0 and div0.hard_violation
 
     # Absurd command spike -> hard violation (reward 0).

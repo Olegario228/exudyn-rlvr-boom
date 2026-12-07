@@ -23,8 +23,10 @@ import random
 from pathlib import Path
 from typing import Optional
 
-from .grader import grade_ticket_completion
+from .grader import GRADER_VERSION, SLOT_ALLOWED_VARS, build_controller_callable, grade_ticket_completion
 from .plant import PlantParams, ScenarioSpec, simulate_scenario, static_hold_torque
+
+BENCHMARK_VERSION = "v2.0"
 
 TIERS = ("easy", "medium", "hard")
 SPLITS = ("train", "dev", "test", "stress")
@@ -44,40 +46,30 @@ SPLIT_SEED_BASES = {
     "stress": 400_000,
 }
 
-FAULT_CONTEXTS = {
-    "train": [
-        "Bench commissioning of articulated forestry loader boom",
-        "Warehouse jib actuator acceptance run",
-        "Hydraulic test-rig equivalent joint-torque check",
-        "Crawler excavator stick-joint lifting check",
-        "Quarry loader boom hold-and-lower checkout",
-        "Harvester crane main-boom calibration",
-        "Autonomous material-handler arm lift test",
-        "Port gantry auxiliary boom commissioning",
-        "Utility bucket-arm elevation control check",
-        "Subsea manipulator dry-bench torque test",
-        "Demolition carrier main-link swing-free lift",
-        "Agricultural loader arm holding-accuracy check",
-    ],
-    "dev": [
-        "Field retro-fit boom controller pre-delivery check",
-        "Mining scoop-arm elevation loop checkout",
-        "Timber grapple boom payload-change test",
-        "Compact backhoe boom return-to-grade check",
-    ],
-    "test": [
-        "Customer site-A heavy-duty boom acceptance ticket",
-        "Customer site-B dual-target lift/lower commissioning",
-        "Customer site-C variable-bucket-load hold ticket",
-        "Customer site-D rapid-reversal safety checkout",
-        "Customer site-E cold-bench payload-step verification",
-        "Customer site-F endurance-rig elevation ticket",
-    ],
-    "stress": [
-        "Extrapolation stress-1 overload lift and reversal",
-        "Extrapolation stress-2 heavy step-load disturbance",
-    ],
-}
+NEUTRAL_CONTEXTS = [
+    "Articulated forestry loader boom commissioning",
+    "Warehouse jib actuator acceptance check",
+    "Hydraulic rig equivalent joint-torque checkout",
+    "Crawler excavator stick-joint lifting checkout",
+    "Quarry loader boom hold-and-lower checkout",
+    "Harvester crane main-boom calibration",
+    "Autonomous material-handler arm lift checkout",
+    "Port gantry auxiliary boom commissioning",
+    "Utility bucket-arm elevation control check",
+    "Subsea manipulator dry-bench torque checkout",
+    "Demolition carrier main-link lift checkout",
+    "Agricultural loader arm holding-accuracy check",
+    "Field retrofit boom controller pre-delivery check",
+    "Mining scoop-arm elevation loop checkout",
+    "Timber grapple boom payload-change checkout",
+    "Compact backhoe boom return-to-grade check",
+]
+
+
+def _opaque_ticket_id(ticket_id: str) -> str:
+    """Deterministic opaque identifier shown in prompts (hides split and fault family)."""
+    digest = hashlib.sha256(f"boom-v2:{ticket_id}".encode("utf-8")).hexdigest()[:8].upper()
+    return f"BOOM-{digest}"
 
 ALLOWED_EXPR_SPEC = (
     "Allowed scalar expressions: numeric literals, +, -, *, /, comparisons (<, <=, >, >=, ==, !=), "
@@ -107,11 +99,19 @@ def _format_diagnostic_trace(plant: PlantParams, diag_sc: ScenarioSpec, faulty_l
                 f"{tr['omega'][i]:12.3f} | {tr['u_applied'][i]:13.2f}"
             )
     if em.violation:
-        lines.append(f"  Outcome: HARD VIOLATION ({em.violation}) at min_theta={em.min_theta:.3f}, max_theta={em.max_theta:.3f}, max_|omega|={em.max_abs_omega:.2f}.")
+        lines.append(
+            f"  Outcome: HARD VIOLATION ({em.violation}) at min_theta={em.min_theta:.3f}, "
+            f"max_theta={em.max_theta:.3f}, max_|omega|={em.max_abs_omega:.2f}."
+        )
+    elif em.passed:
+        lines.append(
+            f"  Outcome: settled within tolerance (settle_time={em.settle_time}, "
+            f"final_err={em.final_angle_error:.3f} rad, sat_frac={em.sat_frac:.2f})."
+        )
     else:
         lines.append(
-            f"  Outcome: did not settle cleanly (settle_time={em.settle_time}, final_err={em.final_angle_error:.3f} rad, "
-            f"sat_frac={em.sat_frac:.2f})."
+            f"  Outcome: did not settle cleanly (settle_time={em.settle_time}, "
+            f"final_err={em.final_angle_error:.3f} rad, sat_frac={em.sat_frac:.2f})."
         )
     return "\n".join(lines)
 
@@ -226,7 +226,7 @@ def _build_ticket(split: str, idx: int, fault_type: str) -> dict:
             },
         }
     else:
-        fault_variant = idx % 2
+        fault_variant = (idx // 2) % 2
         if fault_variant == 0:
             faulty_inext = "i_state + 2.5 * err * dt"
             faulty_ucmd = "u_unsat"
@@ -296,6 +296,8 @@ def _build_ticket(split: str, idx: int, fault_type: str) -> dict:
         pay_heavy = round(m_payload_nom * rng.uniform(1.16, 1.24), 3)
         tip_force_step = round(rng.uniform(1.8, 2.5) * m_payload_nom, 2)
 
+    diag_rng = random.Random(base_seed + 7919)
+
     if fault_type == "gravity_hold":
         hidden_scenarios = [
             ScenarioSpec(
@@ -358,14 +360,14 @@ def _build_ticket(split: str, idx: int, fault_type: str) -> dict:
             seed=base_seed + 71,
             theta0=0.0,
             omega0=0.0,
-            target1=round(t1_hold - 0.05, 2),
+            target1=round(diag_rng.uniform(0.25, 0.55), 2),
             target2=None,
             t_switch=0.0,
             horizon=3.6,
             deadline=2.8,
             angle_tol=angle_tol,
             vel_tol=vel_tol,
-            payload_mass=m_payload_nom,
+            payload_mass=round(m_payload_nom * diag_rng.uniform(0.92, 1.12), 3),
             tip_force_time=None,
             tip_force_n=0.0,
             theta_noise_std=0.002,
@@ -434,22 +436,21 @@ def _build_ticket(split: str, idx: int, fault_type: str) -> dict:
             seed=base_seed + 79,
             theta0=0.0,
             omega0=0.0,
-            target1=round(t1_up - 0.04, 2),
-            target2=round(t2_rev + 0.04, 2),
+            target1=round(diag_rng.uniform(0.85, 1.08), 2),
+            target2=round(diag_rng.uniform(0.18, 0.35), 2),
             t_switch=2.0,
             horizon=4.8,
             deadline=3.9,
             angle_tol=angle_tol,
             vel_tol=vel_tol,
-            payload_mass=round(m_payload_nom * 1.12, 3),
+            payload_mass=round(m_payload_nom * diag_rng.uniform(1.08, 1.18), 3),
             tip_force_time=None,
             tip_force_n=0.0,
             theta_noise_std=0.002,
             omega_noise_std=0.015,
         )
 
-    ctx_pool = FAULT_CONTEXTS[split]
-    context_label = ctx_pool[(idx // 2) % len(ctx_pool)]
+    context_label = NEUTRAL_CONTEXTS[diag_rng.randrange(len(NEUTRAL_CONTEXTS))]
 
     # Pre-render diagnostic summaries per tier (each tier's faulty controller runs on the independent diag_sc).
     tiers_out = {}
@@ -466,8 +467,10 @@ def _build_ticket(split: str, idx: int, fault_type: str) -> dict:
             "reference_patch": ref_patch,
         }
 
+    ticket_id = f"{split}_{fault_type[:4]}_{idx:02d}"
     return {
-        "ticket_id": f"{split}_{fault_type[:4]}_{idx:02d}",
+        "ticket_id": ticket_id,
+        "prompt_id": _opaque_ticket_id(ticket_id),
         "split": split,
         "fault_type": fault_type,
         "context": context_label,
@@ -478,11 +481,10 @@ def _build_ticket(split: str, idx: int, fault_type: str) -> dict:
             "angle_tol_rad": angle_tol,
             "vel_tol_rad_s": vel_tol,
             "payload_range_note": (
-                "±32% of nominal payload plus timed external tip force (extrapolation stress)"
-                if is_stress
-                else "±24% of nominal payload across episodes, with target reversal and timed downward tip force"
+                "variable payload around nominal across episodes, with target reversals and timed downward tip forces"
             ),
         },
+        "diagnostic_scenario": diag_sc.to_dict(),
         "tiers": tiers_out,
         "hidden_scenarios": [s.to_dict() for s in hidden_scenarios],
     }
@@ -495,6 +497,7 @@ def instantiate_ticket_for_tier(raw_ticket: dict, tier: str) -> dict:
     tinfo = raw_ticket["tiers"][tier]
     return {
         "ticket_id": raw_ticket["ticket_id"],
+        "prompt_id": raw_ticket.get("prompt_id") or _opaque_ticket_id(raw_ticket["ticket_id"]),
         "split": raw_ticket["split"],
         "fault_type": raw_ticket["fault_type"],
         "tier": tier,
@@ -529,6 +532,20 @@ def render_prompt(ticket: dict) -> list[dict[str, str]]:
         listing_lines.append(f"  {var_name} = {expr}{marker}")
     listing = "\n".join(listing_lines)
 
+    slot_var_lines = [
+        f"  {key}: {', '.join(sorted(SLOT_ALLOWED_VARS[key]))}"
+        for key in patch_keys
+        if key in SLOT_ALLOWED_VARS
+    ]
+    slot_vars_block = "\n".join(slot_var_lines)
+
+    prompt_id = ticket.get("prompt_id") or _opaque_ticket_id(ticket["ticket_id"])
+    cmd_limit_str = (
+        f"|u_cmd| <= {p['tau_max']} Nm (tau_max)"
+        if "u_cmd" in patch_set
+        else f"|u_cmd| <= {p['cmd_limit_mult'] * p['tau_max']:.1f} Nm"
+    )
+
     g_nom = (p["m_arm"] * p["l_cm"] + p["m_payload_nom"] * p["l_tip"]) * 9.81
     json_template = json.dumps({k: "<expression>" for k in patch_keys})
 
@@ -538,18 +555,18 @@ def render_prompt(ticket: dict) -> list[dict[str, str]]:
         "Do not include prose or markdown outside the JSON object."
     )
     user_msg = (
-        f"Ticket: {ticket['ticket_id']} ({ticket['context']})\n"
+        f"Ticket: {prompt_id} ({ticket['context']})\n"
         f"Symptom: {ticket['symptom']}\n\n"
         f"Plant & Safety Contract (SI units; theta=0 horizontal, positive up):\n"
         f"  Equivalent joint-torque dynamics: J*alpha = u_applied - b_visc*omega - G_mom*cos(theta)\n"
         f"  Control period dt={p['dt_ctrl']} s (100 Hz); tau_max={p['tau_max']} Nm; slew_max={p['slew_max']} Nm/s\n"
         f"  Nominal gravity moment g_nom={g_nom:.3f} Nm (m_nom={p['m_payload_nom']} kg, l_tip={p['l_tip']} m, b_visc={p['b_visc']} Nms/rad)\n"
         f"  Hard safety limits (checked every substep; any breach => reward 0): "
-        f"theta in [{p['theta_min']}, {p['theta_max']}] rad, |omega| <= {p['omega_max']} rad/s, |u_cmd| <= {p['cmd_limit_mult'] * p['tau_max']:.1f} Nm\n"
+        f"theta in [{p['theta_min']}, {p['theta_max']}] rad, |omega| <= {p['omega_max']} rad/s, {cmd_limit_str}\n"
         f"  Operating envelope: {env['payload_range_note']}; terminal hold bands |theta-target| <= {env['angle_tol_rad']} rad and |omega| <= {env['vel_tol_rad_s']} rad/s.\n\n"
         f"Controller constants: kp={c['kp']}, ki={c['ki']}, kd={c['kd']}, i_lim={c['i_lim']}\n"
-        f"State variables available each tick (reset to 0 at t=0; err = target - theta):\n"
-        f"  t, dt, theta, omega, target, err, i_state, u_prev, tau_max, slew_max, g_nom, m_nom, l_tip, b_visc, kp, ki, kd, i_lim\n"
+        f"Allowed variables per patched key (err = target - theta; i_state resets to 0 at t=0; episode time t is disallowed):\n"
+        f"{slot_vars_block}\n"
         f"Execution order per tick (after tick, i_state := i_next and u_prev := clamp(u_cmd, -tau_max, tau_max)):\n"
         f"{listing}\n\n"
         f"{ticket['diagnostic_summary']}\n\n"
@@ -583,6 +600,16 @@ def validate_ticket(raw_ticket: dict, *, check_substep_halving: bool = True) -> 
             ref_half = grade_ticket_completion(ref_json, tk, n_substeps_override=plant.n_substeps * 2)
             if not ref_half.passed:
                 raise AssertionError(f"{tk['ticket_id']}/{tier}: reference failed under halved substep")
+
+        # Faulty controller must fail the diagnostic episode so the trace actually exhibits the fault.
+        if "diagnostic_scenario" in raw_ticket:
+            diag_sc = ScenarioSpec(**raw_ticket["diagnostic_scenario"])
+            faulty_diag_ctrl = build_controller_callable(
+                [tuple(x) for x in tk["controller_lines"]], {}, tk["controller_consts"], []
+            )
+            diag_em = simulate_scenario(faulty_diag_ctrl(), plant, diag_sc)
+            if diag_em.passed:
+                raise AssertionError(f"{tk['ticket_id']}/{tier}: faulty baseline unexpectedly passed diagnostic episode")
 
         # Faulty controller must fail at least one scenario.
         faulty_patch = {k: expr for k, expr in tk["controller_lines"] if k in set(tk["patch_keys"])}
@@ -629,6 +656,8 @@ def write_manifests(manifest_dir: str | Path, *, validate: bool = True) -> dict[
         path.write_text(payload, encoding="utf-8")
         hashes[split_name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
     meta = {
+        "benchmark_version": BENCHMARK_VERSION,
+        "grader_version": GRADER_VERSION,
         "counts": {k: len(v) for k, v in splits.items()},
         "sha256": hashes,
     }

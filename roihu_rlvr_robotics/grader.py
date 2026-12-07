@@ -23,7 +23,15 @@ from typing import Any, Callable, Optional
 
 from .plant import EpisodeMetrics, ExudynSolverError, PlantParams, ScenarioSpec, exudyn_version, simulate_scenario
 
-GRADER_VERSION = "roihu-exudyn-boom-grader-v1.0"
+GRADER_VERSION = "roihu-exudyn-boom-grader-v2.0"
+
+# Per-slot variable allowlists for patched controller expressions (derived from reference patches).
+# Unpatched default lines retain full controller scope; patched slots can never read episode time `t`.
+SLOT_ALLOWED_VARS: dict[str, frozenset[str]] = {
+    "u_ff": frozenset({"g_nom", "theta"}),
+    "i_next": frozenset({"dt", "err", "i_lim", "i_state", "tau_max", "u_unsat"}),
+    "u_cmd": frozenset({"tau_max", "u_unsat"}),
+}
 
 MAX_RAW_BYTES = 4096
 MAX_EXPR_CHARS = 320
@@ -293,14 +301,31 @@ def build_controller_callable(
     compiled: list[tuple[str, BoundedExpr]] = []
     defined = set(base_vars)
     for var_name, default_expr in controller_lines:
-        expr_src = patch_map[var_name] if var_name in req_set else default_expr
-        compiled.append((var_name, BoundedExpr(expr_src, frozenset(defined))))
+        if var_name in req_set:
+            expr_src = patch_map[var_name]
+            slot_limit = SLOT_ALLOWED_VARS.get(var_name)
+            allowed = frozenset((defined & slot_limit) if slot_limit is not None else (defined - {"t"}))
+            try:
+                compiled.append((var_name, BoundedExpr(expr_src, allowed)))
+            except PatchParseError as exc:
+                msg = str(exc)
+                if exc.category == "expr_error" and msg.startswith("unknown variable '") and msg.endswith("'"):
+                    bad_var = msg[len("unknown variable '") : -1]
+                    if bad_var in defined:
+                        raise PatchParseError(
+                            "expr_error",
+                            f"disallowed variable '{bad_var}' in slot '{var_name}'",
+                        ) from exc
+                raise PatchParseError(exc.category, f"slot '{var_name}': {msg}") from exc
+        else:
+            compiled.append((var_name, BoundedExpr(default_expr, frozenset(defined))))
         defined.add(var_name)
 
     if "u_cmd" not in defined:
         raise ValueError("controller_lines must define u_cmd")
 
     consts_copy = {k: float(v) for k, v in controller_consts.items()}
+    enforce_cmd_limit = "u_cmd" in req_set
 
     def make_controller() -> Callable[[dict], float]:
         i_state = 0.0
@@ -334,6 +359,7 @@ def build_controller_callable(
             u_prev = -tau_lim if u_cmd < -tau_lim else (tau_lim if u_cmd > tau_lim else u_cmd)
             return u_cmd
 
+        controller_fn.enforce_cmd_limit = enforce_cmd_limit  # type: ignore[attr-defined]
         return controller_fn
 
     return make_controller

@@ -48,6 +48,7 @@ from exudyn.itemInterface import (
 
 G_ACCEL = 9.81
 SPECTRAL_RADIUS = 0.9
+CMD_LIMIT_REL_TOL = 1e-6
 
 
 class ExudynSolverError(RuntimeError):
@@ -325,11 +326,17 @@ def simulate_scenario(
     *,
     n_substeps_override: Optional[int] = None,
     record_trace: bool = False,
+    enforce_cmd_limit: Optional[bool] = None,
 ) -> EpisodeMetrics:
     """Run one deterministic episode in headless Exudyn (fixed-step Generalized-Alpha).
 
     Raises ExudynSolverError if Exudyn fails to assemble or solve (caller classifies as infra_error).
     """
+    check_cmd_limit = (
+        bool(getattr(controller_fn, "enforce_cmd_limit", False))
+        if enforce_cmd_limit is None
+        else bool(enforce_cmd_limit)
+    )
     n_ticks = int(round(sc.horizon / plant.dt_ctrl))
     n_sub = plant.n_substeps if n_substeps_override is None else int(n_substeps_override)
     if n_sub < 1:
@@ -474,6 +481,9 @@ def simulate_scenario(
             if abs(u_cmd) > plant.cmd_limit_mult * plant.tau_max:
                 state["violation"] = "absurd_command"
                 return False
+            if check_cmd_limit and abs(u_cmd) > plant.tau_max * (1.0 + CMD_LIMIT_REL_TOL):
+                state["violation"] = "command_limit"
+                return False
 
             u_app = apply_actuator_limits(u_cmd, state["u_prev"], plant)
             if abs(u_app) >= 0.98 * plant.tau_max:
@@ -484,8 +494,13 @@ def simulate_scenario(
             state["u_prev"] = u_app
             return True
 
-        def pre_step(mbs_arg, _t):
+        def pre_step(mbs_arg, t):
             k = state["step_idx"]
+            expected_t = (k + 1) * dt_phys
+            if abs(float(t) - expected_t) > 1e-6 * dt_phys:
+                raise ExudynSolverError(
+                    f"fixed-step desync at step {k}: solver t={t:.9g} != expected {expected_t:.9g}"
+                )
             coords = mbs_arg.GetNodeOutput(n_boom, ex.OutputVariableType.CoordinatesTotal)
             vels = mbs_arg.GetNodeOutput(n_boom, ex.OutputVariableType.Coordinates_t)
             theta_cur = float(coords[2])
@@ -514,6 +529,8 @@ def simulate_scenario(
             sim = ex.SimulationSettings()
             sim.timeIntegration.numberOfSteps = n_steps
             sim.timeIntegration.endTime = float(n_ticks * plant.dt_ctrl)
+            sim.timeIntegration.adaptiveStep = False
+            sim.timeIntegration.automaticStepSize = False
             sim.timeIntegration.verboseMode = 0
             sim.solution.file.write = False
             sim.timeIntegration.generalizedAlpha.spectralRadius = SPECTRAL_RADIUS
@@ -562,8 +579,14 @@ def simulate_scenario_oracle(
     *,
     n_substeps_override: Optional[int] = None,
     record_trace: bool = False,
+    enforce_cmd_limit: Optional[bool] = None,
 ) -> EpisodeMetrics:
     """Independent scalar semi-implicit Euler oracle used ONLY for regression verification against Exudyn."""
+    check_cmd_limit = (
+        bool(getattr(controller_fn, "enforce_cmd_limit", False))
+        if enforce_cmd_limit is None
+        else bool(enforce_cmd_limit)
+    )
     n_ticks = int(round(sc.horizon / plant.dt_ctrl))
     n_sub = plant.n_substeps if n_substeps_override is None else int(n_substeps_override)
     dt_phys = plant.dt_ctrl / n_sub
@@ -618,6 +641,9 @@ def simulate_scenario_oracle(
             break
         if abs(u_cmd) > plant.cmd_limit_mult * plant.tau_max:
             violation = "absurd_command"
+            break
+        if check_cmd_limit and abs(u_cmd) > plant.tau_max * (1.0 + CMD_LIMIT_REL_TOL):
+            violation = "command_limit"
             break
 
         u_applied = apply_actuator_limits(u_cmd, u_prev, plant)

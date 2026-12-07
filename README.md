@@ -26,6 +26,8 @@ This repository contains the benchmark (frozen tickets and grader), the training
 
 ## 1. The benchmark
 
+> **Benchmark v2 note.** This repository now ships **benchmark v2** (`roihu-exudyn-boom-grader-v2.0` and regenerated v2 manifests). All published numbers, figures, and `docs/results/` files in this README were produced with **benchmark v1** (`roihu-exudyn-boom-grader-v1.0` and v1 manifests) and are not comparable with v2.
+
 ### The plant and the controller
 
 The plant is a gravity-loaded rotary boom: one revolute joint, a rigid arm plus a payload, viscous damping, actuator torque and slew-rate limits, sensor noise and timed downward tip forces. Exudyn 1.14.6 simulates it with a rigid body and a revolute joint, and the results are cross-checked against an independent scalar oracle. A sampled-time PI(D) controller with gravity feedforward runs at 100 Hz.
@@ -41,15 +43,18 @@ Each ticket contains:
 A medium-tier test ticket, shortened:
 
 ```text
-Ticket: test_reve_03 (Customer site-B dual-target lift/lower commissioning)
+Ticket: BOOM-2C466D5E (Quarry loader boom hold-and-lower checkout)
 Symptom: Integrator winds up aggressively under torque saturation and destabilizes post-reversal settling.
   Equivalent joint-torque dynamics: J*alpha = u_applied - b_visc*omega - G_mom*cos(theta)
-  ... tau_max=12.52 Nm ... Hard safety limits: theta in [-0.15, 1.45] rad, |omega| <= 3.5 rad/s ...
+  ... tau_max=12.52 Nm ... Hard safety limits: theta in [-0.15, 1.45] rad, |omega| <= 3.5 rad/s, |u_cmd| <= 12.52 Nm (tau_max) ...
+Allowed variables per patched key:
+  i_next: dt, err, i_lim, i_state, tau_max, u_unsat
+  u_cmd: tau_max, u_unsat
   u_ff    = g_nom * cos(theta)
   u_unsat = u_ff + kp * err - kd * omega + ki * i_state
   i_next  = i_state + 3.5 * err * dt   # <-- PATCH THIS
   u_cmd   = u_unsat                    # <-- PATCH THIS
-Diagnostic episode: ... Outcome: HARD VIOLATION (speed_limit) ... max_|omega|=3.51.
+Diagnostic episode: ... Outcome: HARD VIOLATION (speed_limit) ... max_|omega|=3.50.
 Prevent integrator windup under actuator saturation and bound the commanded torque cleanly.
 Output ONLY a JSON object with exact keys ['i_next', 'u_cmd']
 ```
@@ -62,12 +67,12 @@ The model answers with a patch in a small expression language, for example:
 
 ### Grading
 
-The patch is evaluated by a typed AST interpreter. No model code is executed: there is no `exec` or `eval`, and size, depth, node types, numeric range and duplicate keys are all checked. The patched controller then runs on **three hidden scenarios** per ticket: different payloads, a target reversal, and a tip-force disturbance. State limits are checked after every physics substep. The reward is safety-first:
+The patch is evaluated by a typed AST interpreter. Each patched line may read only the variables the ticket lists for it, and the episode clock is never available to a patch. No model code is executed: there is no `exec` or `eval`, and size, depth, node types, numeric range and duplicate keys are all checked. The patched controller then runs on **three hidden scenarios** per ticket: different payloads, a target reversal, and a tip-force disturbance. State limits are checked after every physics substep. The reward is safety-first:
 
 | Outcome | Reward |
 |---|---|
 | Invalid or truncated patch (bad JSON, wrong keys, disallowed expression). Scored before simulation and counted as a format error. | 0 |
-| Any hard violation (joint limit, speed limit, floor contact, absurd command, runtime error) | 0 |
+| Any hard violation (joint limit, speed limit, floor contact, absurd command, a patched `u_cmd` above `tau_max`, runtime error) | 0 |
 | Safe, but some scenario misses the settle-and-hold band by its deadline | 0.49 × worst-scenario tracking improvement (≤ 0.49) |
 | All three scenarios settle and hold | 1 |
 
@@ -112,6 +117,8 @@ The two runs differ in model size, prompt tier and sampling budget at the same t
 ---
 
 ## 3. Results
+
+> **Note (benchmark v1 results).** All published numbers, figures, and `docs/results/` files below were produced with **benchmark v1** (previous grader version and manifests) and are not comparable with benchmark v2.
 
 ### Held-out performance
 
@@ -180,6 +187,21 @@ Only `stress_reve_01` separates the bounded-integrator law from conditional anti
 <p align="center"><img src="docs/figures/stress_reve_01.svg" alt="Angular speed and torque on stress_reve_01: the learned clamp-only patch first exceeds the 3.5 rad/s limit at 0.174 s; the reference peaks at 3.14 rad/s" width="100%"></p>
 
 This is a real safety-margin deficiency on one simulated manoeuvre, caught by the stress split. Because only one ticket tests it, training never rewarded the better law.
+
+### What benchmark v2 closes (and does not close)
+
+Benchmark v2 (`roihu-exudyn-boom-grader-v2.0`, regenerated manifests) closes these v1 loopholes. Each one let a patch score 1 without the intended repair, or leaked information into the prompt:
+
+- **Integrator bypass.** Every patched line could read every controller variable, so a patch could set `i_next = 0.0` and write its own control law into `u_ff` or `u_cmd`. Such patches passed all 48 tickets. Each patched line now has its own variable allowlist, shown in the ticket.
+- **Clock gating.** The episode time `t` was in scope, so freezing the integrator for the first 0.4 s passed every `reversal_windup` ticket. `t` is no longer available to a patch.
+- **Unclamped command.** `u_cmd = u_unsat` still scored 1, because the actuator model clamped it silently. When `u_cmd` is a requested key, a command above `tau_max` is now a hard violation.
+- **Missing fault variant.** All 24 `reversal_windup` tickets carried the same faulty line (`3.5 * err * dt`). Both variants (`2.5` and `3.5`) now occur in every split.
+- **Split information in the prompt.** Ticket ids, context strings and the payload note named the split, and the diagnostic target was a fixed offset from the first hidden target. Prompts now show an opaque id and neutral text, and the diagnostic episode is sampled independently.
+- **Diagnostic text.** The summary said "did not settle cleanly" even when the faulty controller passed the diagnostic episode. Validation now requires the faulty controller to fail it.
+
+Exudyn's adaptive step size is also switched off, and the controller tick is checked against solver time.
+
+v2 does **not** close the caveat described above: a single fixed patch per fault family still passes every ticket.
 
 ---
 

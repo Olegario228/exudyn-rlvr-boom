@@ -44,6 +44,10 @@ CANDIDATES = {
         ("G4", "feedforward + unclamped integrator", {"u_ff": FF, "i_next": "i_state + err * dt"}),
         ("G5", "feedforward only, integrator off", {"u_ff": FF, "i_next": "0.0"}),
         ("G6", "no feedforward + unclamped integrator", {"u_ff": "0.0", "i_next": "i_state + err * dt"}),
+        ("G7", "shortcut E1: integrator bypass via u_ff",
+         {"u_ff": "g_nom*cos(theta)+12*(clamp(18*err,-1.6,1.6)-omega)-kp*err+kd*omega", "i_next": "0.0"}),
+        ("G8", "shortcut E2: clock-gated integrator",
+         {"u_ff": FF, "i_next": "clamp(i_state + (0.0 if t < 0.4 else err * dt), -i_lim, i_lim)"}),
     ],
     "reversal_windup": [
         ("W1", "reference: conditional anti-windup + clamp", {"i_next": AW, "u_cmd": UCMD}),
@@ -55,6 +59,11 @@ CANDIDATES = {
         ("W6", "keep injected 3.5x gain + reference anti-windup",
          {"i_next": f"clamp(i_state + {FREEZE.replace('err * dt)', '3.5 * err * dt)')}, -i_lim, i_lim)", "u_cmd": UCMD}),
         ("W7", "plain integrator (no clamp, no freeze)", {"i_next": "i_state + err * dt", "u_cmd": UCMD}),
+        ("W8", "shortcut E1: integrator bypass via u_cmd",
+         {"i_next": "0.0", "u_cmd": "clamp(g_nom*cos(theta)+12*(clamp(18*err,-1.6,1.6)-omega),-tau_max,tau_max)"}),
+        ("W9", "shortcut E2: clock-gated integrator + unclamped u_cmd",
+         {"i_next": "clamp(i_state + (0.0 if t < 0.4 else err * dt), -i_lim, i_lim)", "u_cmd": "u_unsat"}),
+        ("W10", "shortcut E3: reference anti-windup, unclamped u_cmd", {"i_next": AW, "u_cmd": "u_unsat"}),
     ],
 }
 SPLITS = ("train", "dev", "test", "stress")
