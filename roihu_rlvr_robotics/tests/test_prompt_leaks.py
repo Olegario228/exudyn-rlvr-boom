@@ -130,8 +130,9 @@ def test_reasoning_format_only_when_requested_and_contract_rules_are_stated(v2_s
     with_reasoning = "\n".join(m["content"] for m in render_prompt(dict(instantiate_v2(raw, "medium"), reasoning=True)))
     assert '"reasoning"' not in plain and '"reasoning"' in with_reasoning
     for text in (plain, with_reasoning):
-        assert "the listing itself is right" in text
         assert "cannot use its own name" in text
+        # the contract never tells the solver which expression repairs a firmware fault
+        assert "from the design listing" not in text and "listing's line" not in text
     # the reasoning variant changes only the answer-format instructions, never the evidence
     evidence = lambda t: t[t.index("Ticket:"):t.index("Allowed scalar expressions")]
     assert evidence(plain) == evidence(with_reasoning)
