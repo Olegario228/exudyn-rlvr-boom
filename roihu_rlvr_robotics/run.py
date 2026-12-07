@@ -516,6 +516,87 @@ def cmd_train(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2))
 
 
+def cmd_harvest_sft_v2(args: argparse.Namespace) -> None:
+    from .sft_v2 import harvest_verified_sft
+
+    tickets = load_split(args.manifest_dir, "train", "medium")
+    if not tickets or tickets[0].get("version") != 2:
+        raise ValueError("harvest-sft-v2 requires a v2 train manifest")
+    if args.vllm_max_model_len is None:
+        args.vllm_max_model_len = 12288 if args.shots else 4096
+    m_hash = manifest_sha256(args.manifest_dir, "train")
+    pol = _build_policy(args, attach_lora=False, adapter_path=args.adapter_path)
+    fams = tuple(x.strip() for x in args.filter_families.split(",") if x.strip())
+    summary = harvest_verified_sft(
+        pol,
+        tickets,
+        args.out_jsonl,
+        source_model=args.source_label or Path(args.model_path).name,
+        manifest_hash=m_hash,
+        limit_tickets=args.limit_tickets,
+        filter_families=fams,
+        shots=args.shots,
+        draws_per_ticket=args.draws,
+        temperature=args.temperature,
+        max_new_tokens=args.max_new_tokens,
+        seed=args.seed,
+        workers=args.workers,
+        batch_tickets=args.batch_tickets,
+        require_diag_correct=not args.allow_wrong_diag,
+    )
+    print(json.dumps(summary, indent=2))
+
+
+def cmd_sft_v2(args: argparse.Namespace) -> None:
+    from .sft_v2 import SFTConfigV2, build_balanced_sft_examples, run_sft_v2
+
+    paths: list[Path] = []
+    for raw in args.dataset_jsonl or []:
+        p = Path(raw)
+        if p.is_dir():
+            paths.extend(sorted(p.glob("*.jsonl")))
+        else:
+            paths.append(p)
+    if not paths:
+        raise ValueError("pass at least one --dataset-jsonl file or directory")
+
+    examples, dstats = build_balanced_sft_examples(
+        paths,
+        max_per_family=args.max_per_family,
+        max_pairs=args.max_pairs,
+        max_per_ticket=args.max_per_ticket,
+        seed=args.seed,
+    )
+    cfg = SFTConfigV2(
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        microbatch_size=args.microbatch_size,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        warmup_ratio=args.warmup_ratio,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_targets=args.lora_targets,
+        dtype=args.dtype,
+        attn_implementation=args.attn_impl,
+        gradient_checkpointing=args.grad_ckpt,
+        seed=args.seed,
+        max_per_family=args.max_per_family,
+        max_pairs=args.max_pairs,
+        max_per_ticket=args.max_per_ticket,
+    )
+    summary = run_sft_v2(
+        args.model_path,
+        examples,
+        args.out_dir,
+        cfg,
+        merged_out_dir=args.merged_out_dir,
+        local_files_only=not args.allow_online,
+        dataset_stats=dstats,
+    )
+    print(json.dumps(summary, indent=2))
+
+
 def cmd_eval(args: argparse.Namespace) -> None:
     from .tasks_v2 import ablate_evidence, calibration_subset, few_shot_examples
 
@@ -723,6 +804,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_t2.add_argument("--max-wall-minutes", type=float, default=None)
     p_t2.add_argument("--resume-from", default=None)
     p_t2.set_defaults(func=cmd_train_v2)
+
+    p_hs = sub.add_parser("harvest-sft-v2", help="Harvest Exudyn-verified train-only completions for Option B SFT")
+    add_common(p_hs)
+    p_hs.set_defaults(manifest_dir="roihu_rlvr_robotics/manifests_v2", vllm_max_model_len=None, temperature=0.7)
+    p_hs.add_argument("--out-jsonl", required=True)
+    p_hs.add_argument("--adapter-path", default=None)
+    p_hs.add_argument("--source-label", default=None)
+    p_hs.add_argument("--limit-tickets", type=int, default=1000)
+    p_hs.add_argument("--filter-families", default="", help="optional comma list of single-fault families to harvest")
+    p_hs.add_argument("--shots", type=int, choices=(0, 3), default=3)
+    p_hs.add_argument("--draws", type=int, default=4)
+    p_hs.add_argument("--batch-tickets", type=int, default=128)
+    p_hs.add_argument("--allow-wrong-diag", action="store_true")
+    p_hs.set_defaults(func=cmd_harvest_sft_v2)
+
+    p_sf = sub.add_parser("sft-v2", help="Assistant-only LoRA SFT on verified train trajectories + merge_and_unload()")
+    p_sf.add_argument("--model-path", required=True)
+    p_sf.add_argument("--dataset-jsonl", action="append", required=True, help="verified train JSONL file or dir (repeatable)")
+    p_sf.add_argument("--out-dir", required=True)
+    p_sf.add_argument("--merged-out-dir", default=None, help="if set, save merged HF checkpoint for eval and downstream RLVR")
+    p_sf.add_argument("--epochs", type=int, default=1)
+    p_sf.add_argument("--batch-size", type=int, default=16)
+    p_sf.add_argument("--microbatch-size", type=int, default=2)
+    p_sf.add_argument("--lr", type=float, default=5e-5)
+    p_sf.add_argument("--weight-decay", type=float, default=0.0)
+    p_sf.add_argument("--warmup-ratio", type=float, default=0.05)
+    p_sf.add_argument("--lora-r", type=int, default=32)
+    p_sf.add_argument("--lora-alpha", type=int, default=64)
+    p_sf.add_argument("--lora-targets", choices=("attn", "all"), default="all")
+    p_sf.add_argument("--dtype", default="bfloat16")
+    p_sf.add_argument("--attn-impl", default="sdpa")
+    p_sf.add_argument("--allow-online", action="store_true")
+    p_sf.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True)
+    p_sf.add_argument("--max-per-family", type=int, default=200)
+    p_sf.add_argument("--max-pairs", type=int, default=600)
+    p_sf.add_argument("--max-per-ticket", type=int, default=2)
+    p_sf.add_argument("--seed", type=int, default=42)
+    p_sf.set_defaults(func=cmd_sft_v2)
 
     p_ev = sub.add_parser("eval", help="Evaluate a policy on a frozen manifest split")
     add_common(p_ev)
