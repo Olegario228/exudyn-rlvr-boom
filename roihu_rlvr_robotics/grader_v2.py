@@ -22,6 +22,7 @@ Any pass scores >= 0.70; any non-pass scores <= 0.70 * 0.49 + 0.15 = 0.493.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Optional
 
@@ -58,12 +59,23 @@ def _unique_object(pairs: list[tuple]) -> dict:
     return obj
 
 
+_FENCED_JSON_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+
+
 def parse_v2_answer(raw_text: str) -> tuple[list[str], dict[str, str], bool]:
     """Return (labels, patch, labels_valid). Raises PatchParseError on structural problems."""
     if not isinstance(raw_text, str) or len(raw_text.encode("utf-8", errors="replace")) > MAX_RAW_BYTES:
         raise PatchParseError("schema_error", "answer exceeds size limit")
+    stripped = raw_text.strip()
+    m = _FENCED_JSON_RE.match(stripped)
+    if m is not None:
+        candidate = m.group(1).strip()
+    elif "```" in stripped:
+        raise PatchParseError("schema_error", "unclosed or malformed code fence")
+    else:
+        candidate = stripped
     try:
-        obj = json.loads(raw_text, object_pairs_hook=_unique_object)
+        obj = json.loads(candidate, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError) as exc:
         raise PatchParseError("schema_error", "answer must be one JSON object") from exc
     if not isinstance(obj, dict) or set(obj) != {"diagnosis", "patch"}:

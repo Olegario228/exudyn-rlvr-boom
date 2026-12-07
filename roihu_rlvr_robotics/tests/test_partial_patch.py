@@ -56,3 +56,18 @@ def test_v1_behaviour_is_unchanged():
         build_controller_callable(v1_lines, {"u_ff": "0.0"}, CONSTS, ["u_ff", "i_next"])
     ok = build_controller_callable(v1_lines, {"u_ff": "0.0", "i_next": "0.0"}, CONSTS, ["u_ff", "i_next"])()
     assert ok(dict(OBS)) == pytest.approx(8.0 * 0.1)
+
+
+def test_parse_v2_answer_strips_clean_markdown_fence_only():
+    from roihu_rlvr_robotics.grader_v2 import parse_v2_answer
+
+    fenced = '```json\n{"diagnosis": ["ff_missing"], "patch": {"u_ff": "g_nom * cos(theta_m)"}}\n```'
+    labels, patch, valid = parse_v2_answer(fenced)
+    assert labels == ["ff_missing"] and patch == {"u_ff": "g_nom * cos(theta_m)"} and valid
+
+    for bad in (
+        '```json\n{"diagnosis": ["ff_missing"], "patch": {}}',                      # unclosed fence
+        'Here is the fix:\n```json\n{"diagnosis": ["ff_missing"], "patch": {}}\n```',  # leading prose
+    ):
+        with pytest.raises(PatchParseError):
+            parse_v2_answer(bad)

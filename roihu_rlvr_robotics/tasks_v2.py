@@ -516,8 +516,10 @@ def render_prompt_v2(ticket: dict) -> list[dict[str, str]]:
         f"{easy_block}\n"
         f"Fault labels (choose one, or two if you find two faults): {labels}\n"
         f"{ALLOWED_EXPR_SPEC}\n"
-        f"Output ONLY a JSON object. Format example (placeholder names, not a real answer): "
-        f'{{"diagnosis": ["<label>"], "patch": {{"<line>": "<expression>"}}}}'
+        f"Patch keys must be bare variable names from: {', '.join(ticket['patch_keys'])} (NOT full `name = expr` lines), "
+        f"and each value must be the right-hand-side scalar expression only (using ONLY the listed available variables).\n"
+        f"Output ONLY one raw JSON object (no markdown fences, no prose). Format example (placeholder names, not a real answer): "
+        f'{{"diagnosis": ["<label>"], "patch": {{"<var_name>": "<rhs_expression>"}}}}'
     )
     return [{"role": "system", "content": system_msg}, {"role": "user", "content": user_msg}]
 
