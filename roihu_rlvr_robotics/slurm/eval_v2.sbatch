@@ -79,6 +79,15 @@ if [[ "${RUN_BASELINES}" != "1" && -z "${ADAPTER_PATH:-}" ]]; then
 fi
 [[ -d "${MANIFEST_DIR}" ]] || { echo "ERROR: manifest dir not found: ${MANIFEST_DIR}" >&2; exit 2; }
 
+# One failing condition (e.g. 3-shot on one split) must not abort the remaining evaluations of the job.
+FAILED_RUNS=()
+run_eval() {
+  if ! srun python3 -m roihu_rlvr_robotics.run eval "$@"; then
+    echo "FAILED eval run: $*" >&2
+    FAILED_RUNS+=("$*")
+  fi
+}
+
 if [[ "${RUN_BASELINES}" == "1" ]]; then
   if [[ -n "${MODEL_NAMES:-}" ]]; then
     read -r -a MODELS_ARR <<< "${MODEL_NAMES}"
@@ -99,7 +108,7 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
 
       # 1. Standard sampling (T=0.7, 8 draws)
       echo "--- ${mname} [sample T=${TEMP}] on ${split} ---"
-      srun python3 -m roihu_rlvr_robotics.run eval \
+      run_eval \
         --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
         --model-path "${mpath}" --split "${split}" --tier "${TIER}" \
         --label "${mname}-sample" --draws "${DRAWS}" --temperature "${TEMP}" \
@@ -108,7 +117,7 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
 
       # 2. Greedy (T=0, 1 draw)
       echo "--- ${mname} [greedy] on ${split} ---"
-      srun python3 -m roihu_rlvr_robotics.run eval \
+      run_eval \
         --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
         --model-path "${mpath}" --split "${split}" --tier "${TIER}" \
         --label "${mname}-greedy" --draws 1 --temperature 0.0 \
@@ -118,7 +127,7 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
       # 3. 3-shot train-only demonstrations (8192 context)
       if [[ "${INCLUDE_3SHOT:-1}" == "1" ]]; then
         echo "--- ${mname} [3-shot] on ${split} ---"
-        srun python3 -m roihu_rlvr_robotics.run eval \
+        run_eval \
           --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
           --vllm-max-model-len 8192 \
           --model-path "${mpath}" --split "${split}" --tier "${TIER}" --shots 3 \
@@ -130,7 +139,7 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
       # 4. Grammar-constrained JSON decoding
       if [[ "${INCLUDE_CONSTRAINED:-1}" == "1" ]]; then
         echo "--- ${mname} [constrained-json] on ${split} ---"
-        srun python3 -m roihu_rlvr_robotics.run eval \
+        run_eval \
           --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-enforce-eager \
           --model-path "${mpath}" --split "${split}" --tier "${TIER}" --constrained-json \
           --label "${mname}-json" --draws "${DRAWS}" --temperature "${TEMP}" \
@@ -149,7 +158,7 @@ if [[ -n "${ADAPTER_PATH:-}" ]]; then
   for split in ${SPLITS}; do
     sval="$(seed_for_split "${split}")"
     echo "--- Adapter ${ADAPTER_LABEL} on ${split} (tier=${TIER}) ---"
-    srun python3 -m roihu_rlvr_robotics.run eval \
+    run_eval \
       --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" \
       --model-path "${MODEL_LOCAL_DIR}" --adapter-path "${ADAPTER_PATH}" \
       --split "${split}" --tier "${TIER}" \
@@ -165,7 +174,7 @@ if [[ -n "${ADAPTER_PATH:-}" ]]; then
     for cond in trace-shuffle raw-trace-shuffle features-removed calibration-hidden; do
       echo "--- Ablation ${cond} on ${ABLATION_SPLIT} ---"
       out_f="${OUT_DIR}/ablations/eval_${ABLATION_SPLIT}_${TIER}_${ADAPTER_LABEL}_${cond}.jsonl"
-      srun python3 -m roihu_rlvr_robotics.run eval \
+      run_eval \
         --manifest-dir "${MANIFEST_DIR}" --backend vllm --vllm-gpu-mem "${VLLM_GPU_MEM}" \
         --model-path "${MODEL_LOCAL_DIR}" --adapter-path "${ADAPTER_PATH}" \
         --split "${ABLATION_SPLIT}" --tier "${TIER}" --ablation "${cond}" \
@@ -195,5 +204,10 @@ done
 if ! compgen -G "${OUT_DIR}/eval_*.jsonl" > /dev/null; then
   echo "ERROR: no eval_*.jsonl was written to ${OUT_DIR} (see SKIP lines above)." >&2
   exit 3
+fi
+if (( ${#FAILED_RUNS[@]} > 0 )); then
+  echo "=== Eval finished with ${#FAILED_RUNS[@]} failed run(s); completed results are in ${OUT_DIR} ===" >&2
+  printf '  FAILED: %s\n' "${FAILED_RUNS[@]}" >&2
+  exit 4
 fi
 echo "=== Eval complete: ${OUT_DIR} ==="
