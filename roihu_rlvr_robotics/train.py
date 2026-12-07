@@ -1,7 +1,7 @@
 """On-policy single-update group-relative LoRA training loop with resumable checkpoints.
 
 Specialization:
-    - Samples G fresh completions per training ticket from the current policy at T=1.0.
+    - Samples and scores G fresh completions per training ticket at the configured temperature.
     - Grades completions in parallel via GraderPool (retries infra errors; discards incomplete groups).
     - Centers & scales rewards per group: A_i = (r_i - mean) / (std + eps) (population std, ddof=0).
     - Skips all-equal groups (std < 1e-8) and logs the zero-advantage rate.
@@ -12,8 +12,12 @@ Specialization:
 from __future__ import annotations
 
 import json
+import math
 import random
+import shutil
+import tempfile
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -86,6 +90,18 @@ def _restore_rng_state(state: dict[str, Any], use_torch: bool) -> None:
             torch.cuda.set_rng_state_all(state["torch_cuda"])
 
 
+def _rename_checkpoint_dir(source: Path, dest: Path) -> None:
+    # Windows file scanners can briefly hold a handle after the last file is closed.
+    for attempt in range(5):
+        try:
+            source.replace(dest)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _save_trainer_checkpoint(
     ckpt_dir: Path,
     policy: Any,
@@ -93,32 +109,54 @@ def _save_trainer_checkpoint(
     *,
     is_torch: bool,
 ) -> None:
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    policy.save_adapter(ckpt_dir / "adapter")
-    (ckpt_dir / "trainer_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    rng_state = _capture_rng_state(is_torch)
-    if is_torch:
-        import torch
+    previous = ckpt_dir.with_name(ckpt_dir.name + ".previous")
+    ckpt_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ckpt_dir.parent, prefix=ckpt_dir.name + ".tmp-") as tmp:
+        staged = Path(tmp)
+        policy.save_adapter(staged / "adapter")
+        (staged / "trainer_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        state = {"optimizer": policy.optimizer_state_dict(), "rng": _capture_rng_state(is_torch)}
+        if is_torch:
+            import torch
 
-        torch.save(
-            {
-                "optimizer": policy.optimizer_state_dict(),
-                "rng": rng_state,
-            },
-            ckpt_dir / "trainer_state.pt",
-        )
-    else:
-        import pickle
+            torch.save(state, staged / "trainer_state.pt")
+        else:
+            import pickle
 
-        with open(ckpt_dir / "trainer_state.pkl", "wb") as f:
-            pickle.dump({"optimizer": policy.optimizer_state_dict(), "rng": rng_state}, f)
+            with open(staged / "trainer_state.pkl", "wb") as f:
+                pickle.dump(state, f)
+
+        # A non-empty directory cannot be replaced directly on Windows or POSIX.
+        if ckpt_dir.exists():
+            if previous.exists():
+                shutil.rmtree(previous)
+            _rename_checkpoint_dir(ckpt_dir, previous)
+        try:
+            _rename_checkpoint_dir(staged, ckpt_dir)
+        except OSError:
+            if previous.exists():
+                _rename_checkpoint_dir(previous, ckpt_dir)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
 
 
-def _load_trainer_checkpoint(ckpt_dir: Path, policy: Any, *, is_torch: bool) -> dict[str, Any]:
+def _load_trainer_checkpoint(ckpt_dir: Path, policy: Any, *, is_torch: bool, identity: dict) -> dict[str, Any]:
     meta = json.loads((ckpt_dir / "trainer_meta.json").read_text(encoding="utf-8"))
+    recorded = {**meta.get("config", {}), **meta}
+    for key, value in identity.items():
+        if key in recorded and recorded[key] != value:
+            raise ValueError(f"Checkpoint {key} mismatch: saved {recorded[key]!r}, requested {value!r}")
+    missing = identity.keys() - recorded.keys()
+    if missing:
+        warnings.warn(f"Legacy checkpoint lacks {', '.join(sorted(missing))}; cannot verify these fields.")
     if is_torch:
         import torch
 
+        learner = getattr(policy, "trainer", policy)
+        expected_adapter = (ckpt_dir / "adapter").resolve()
+        if getattr(learner, "loaded_adapter_path", None) != expected_adapter or learner.updates:
+            raise ValueError(f"Construct a new training policy with adapter_path={str(expected_adapter)!r} before resume.")
         blob = torch.load(ckpt_dir / "trainer_state.pt", map_location="cpu", weights_only=False)
         policy.load_optimizer_state_dict(blob["optimizer"])
         _restore_rng_state(blob["rng"], True)
@@ -133,6 +171,24 @@ def _load_trainer_checkpoint(ckpt_dir: Path, policy: Any, *, is_torch: bool) -> 
     return meta
 
 
+def _truncate_training_log(path: Path, step_idx: int) -> None:
+    if path.exists():
+        with path.open("rb+") as f:
+            while line := f.readline():
+                # Logs are appended in step order. A kill may leave a partial last line.
+                if not line.endswith(b"\n") or (line.strip() and json.loads(line)["step"] >= step_idx):
+                    f.truncate(f.tell() - len(line))
+                    break
+
+
+def _finite_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _finite_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(v) for v in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
 def run_training(
     policy: Any,
     train_tickets: list[dict],
@@ -144,7 +200,11 @@ def run_training(
     resume_from: Optional[str | Path] = None,
     stop_after_steps: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Run resumable on-policy group-relative training and write trajectory JSONL + metrics."""
+    """Run resumable on-policy group-relative training and write trajectory JSONL + metrics.
+
+    For a torch resume, pass a newly constructed policy with adapter_path set to
+    the checkpoint's adapter directory. The trainer restores optimizer and RNG state.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     traj_path = out / "train_trajectories.jsonl"
@@ -162,23 +222,30 @@ def run_training(
     infra_discarded_groups = 0
     updates_applied = 0
 
-    seen_traj_ids: set[str] = set()
-    if traj_path.exists():
-        with open(traj_path, encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    rec0 = json.loads(line)
-                    if "attempt_id" in rec0:
-                        seen_traj_ids.add(rec0["attempt_id"])
-
-    if resume_from is not None and (Path(resume_from) / "trainer_meta.json").exists():
-        meta = _load_trainer_checkpoint(Path(resume_from), policy, is_torch=is_torch)
+    run_identity = {"model_id": model_id, "manifest_hash": manifest_hash}
+    checkpoint_config = {"config": asdict(cfg), **run_identity}
+    if resume_from is not None:
+        identity = {**checkpoint_config["config"], **run_identity}
+        # Operational settings may change between submissions; max_groups may be raised to extend a run.
+        for key in (
+            "workers", "max_wall_minutes", "checkpoint_every_steps", "snapshot_every_steps",
+            "max_retries", "max_groups",
+        ):
+            del identity[key]
+        if not (Path(resume_from) / "trainer_meta.json").exists():
+            raise FileNotFoundError(f"No trainer checkpoint at {resume_from}. Omit resume_from to start a new run.")
+        meta = _load_trainer_checkpoint(Path(resume_from), policy, is_torch=is_torch, identity=identity)
         step_idx = int(meta["step_idx"])
         groups_done = int(meta["groups_done"])
         zero_adv_groups = int(meta["zero_adv_groups"])
         infra_discarded_groups = int(meta["infra_discarded_groups"])
         updates_applied = int(meta["updates_applied"])
+        for path in (metrics_path, traj_path):
+            _truncate_training_log(path, step_idx)
     else:
+        for path in (metrics_path, traj_path):
+            if path.exists():
+                raise ValueError(f"{path} already exists. Resume from a checkpoint or use a new output directory.")
         random.seed(cfg.seed)
         np.random.seed(cfg.seed)
 
@@ -278,9 +345,7 @@ def run_training(
                         "episodes": gres["episodes"],
                         "error": gres.get("error"),
                     }
-                    if attempt_id not in seen_traj_ids:
-                        traj_lines.append(json.dumps(rec) + "\n")
-                        seen_traj_ids.add(attempt_id)
+                    traj_lines.append(json.dumps(_finite_json(rec), allow_nan=False) + "\n")
 
                 if has_infra:
                     infra_discarded_groups += 1
@@ -313,6 +378,7 @@ def run_training(
                     active_advantages,
                     kl_beta=cfg.kl_beta,
                     microbatch_size=cfg.microbatch_size,
+                    temperature=cfg.temperature,
                 )
                 updates_applied += 1
                 updated = True
@@ -339,7 +405,7 @@ def run_training(
                 "wall_s_per_group": round(step_wall / max(1, n_groups_batch), 3),
             }
             with open(metrics_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(mrec) + "\n")
+                f.write(json.dumps(_finite_json(mrec), allow_nan=False) + "\n")
 
             if step_idx % max(1, cfg.checkpoint_every_steps) == 0 or groups_done >= cfg.max_groups:
                 _save_trainer_checkpoint(
@@ -351,7 +417,7 @@ def run_training(
                         "zero_adv_groups": zero_adv_groups,
                         "infra_discarded_groups": infra_discarded_groups,
                         "updates_applied": updates_applied,
-                        "config": asdict(cfg),
+                        **checkpoint_config,
                     },
                     is_torch=is_torch,
                 )
@@ -385,7 +451,7 @@ def run_training(
             "zero_adv_groups": zero_adv_groups,
             "infra_discarded_groups": infra_discarded_groups,
             "updates_applied": updates_applied,
-            "config": asdict(cfg),
+            **checkpoint_config,
         },
         is_torch=is_torch,
     )

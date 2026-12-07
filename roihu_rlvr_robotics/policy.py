@@ -195,6 +195,7 @@ class HFLoRAPolicy:
 
         self.torch = torch
         self.model_path = str(model_path)
+        self.loaded_adapter_path = Path(adapter_path).resolve() if adapter_path is not None else None
         self.max_grad_norm = float(max_grad_norm)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         if self.device.type == "cpu" and dtype == "bfloat16":
@@ -476,8 +477,11 @@ class HFLoRAPolicy:
     ) -> dict[str, float]:
         """Single on-policy group-relative optimizer step with exact microbatch gradient accumulation.
 
-        Loss = mean_i [ -A_i * mean_t log pi(y_{i,t} | x_i, y_{i,<t}) + kl_beta * mean_t k3_t ]
-        where all microbatches normalize by the exact full-batch completion count N = len(completions).
+        The loss averages -A_i * mean_t log pi plus kl_beta * mean_t k2 over completions.
+        For tokens sampled from pi, the gradient of k2 = 0.5 * (log pi - log ref)^2 equals, in
+        expectation at each prefix, the gradient of KL(pi || ref). (Differentiating the k3 sample
+        instead would follow the gradient of KL(ref || pi).) mean_kl reports the detached k3
+        value estimate of KL(pi || ref).
         """
         torch = self.torch
         if self.optimizer is None:
@@ -508,8 +512,8 @@ class HFLoRAPolicy:
             pg_terms = -mb_adv * mean_lp
 
             if kl_beta > 0.0 and self.has_lora:
-                # Exact tokenwise k3 estimator against frozen base (disable_adapter() is valid ONLY when
-                # training starts directly from base; after SFT, disabling LoRA also removes SFT).
+                # Reference = frozen base via disable_adapter(). Valid ONLY when training starts directly
+                # from base; after SFT, disabling LoRA also removes SFT.
                 with torch.no_grad():
                     _, _, _, ref_selected, _ = self.score_completions(
                         mb_comp,
@@ -518,12 +522,13 @@ class HFLoRAPolicy:
                         temperature=temperature,
                         return_tensors=True,
                     )
-                log_q = (ref_selected.detach() - cur_selected).clamp(-20.0, 20.0)
-                k3_tok = torch.exp(log_q) - log_q - 1.0
+                log_ratio = cur_selected - ref_selected.detach()
                 lengths = comp_mask.sum(dim=-1).clamp(min=1).float()
-                k3_seq = (k3_tok * comp_mask.float()).sum(dim=-1) / lengths
-                mb_loss = (pg_terms + float(kl_beta) * k3_seq).sum() / float(n_total)
-                total_kl_val += float(k3_seq.detach().sum().item()) / float(n_total)
+                k2_seq = (0.5 * log_ratio.square() * comp_mask).sum(dim=-1) / lengths
+                mb_loss = (pg_terms + float(kl_beta) * k2_seq).sum() / float(n_total)
+                log_q = -log_ratio.detach().clamp(-20.0, 20.0)
+                k3_seq = ((log_q.expm1() - log_q) * comp_mask).sum(dim=-1) / lengths
+                total_kl_val += float(k3_seq.sum().item()) / float(n_total)
             else:
                 mb_loss = pg_terms.sum() / float(n_total)
 

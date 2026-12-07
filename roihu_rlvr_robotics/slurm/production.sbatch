@@ -35,7 +35,8 @@ else
 fi
 SCRATCH_DIR="/scratch/${CSC_PROJECT}/roihu_rlvr_robotics"
 MODEL_LOCAL_DIR="${MODEL_LOCAL_DIR:-${SCRATCH_DIR}/models/Qwen2.5-Coder-3B-Instruct}"
-RUN_DIR="${SCRATCH_DIR}/runs/prod_${SLURM_JOB_ID}"
+# Set RUN_DIR to the original run directory when resubmitting under a new job ID.
+RUN_DIR="${RUN_DIR:-${SCRATCH_DIR}/runs/prod_${SLURM_JOB_ID}}"
 
 TIER="${TIER:-medium}"
 MAX_GROUPS="${MAX_GROUPS:-24}"
@@ -105,6 +106,14 @@ srun python3 -m roihu_rlvr_robotics.run eval \
   --out-jsonl "${RUN_DIR}/eval_stress_base.jsonl"
 
 # 2. Online single-update group-relative LoRA training on TRAIN split (wall-clock guarded to protect eval time).
+resume_args=()
+checkpoint="${RUN_DIR}/train/checkpoint_latest"
+if [[ -d "${checkpoint}" ]]; then
+  resume_args=(--resume-from "${checkpoint}")
+elif [[ -d "${checkpoint}.previous" ]]; then
+  # A hard kill between the two directory renames leaves the prior checkpoint here.
+  resume_args=(--resume-from "${checkpoint}.previous")
+fi
 # shellcheck disable=SC2086
 srun python3 -m roihu_rlvr_robotics.run train \
   --manifest-dir roihu_rlvr_robotics/manifests \
@@ -127,6 +136,7 @@ srun python3 -m roihu_rlvr_robotics.run train \
   --max-wall-minutes "${TRAIN_WALL_MIN}" \
   --workers "${WORKERS}" \
   --seed 42 \
+  "${resume_args[@]}" \
   --out-dir "${RUN_DIR}/train"
 
 # 3. Frozen-harness ADAPTER evaluation on identical locked test & stress splits (identical seeds & decoding).
