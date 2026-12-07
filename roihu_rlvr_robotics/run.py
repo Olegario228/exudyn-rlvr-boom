@@ -69,6 +69,26 @@ def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter
     )
 
 
+def _drop_partial_tail(path: Path) -> None:
+    """Truncate an unterminated or unparsable last line (job cancelled while appending)."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    data = path.read_bytes()
+    cut = len(data)
+    if not data.endswith(b"\n"):
+        cut = data.rfind(b"\n") + 1
+    else:
+        start = data.rfind(b"\n", 0, len(data) - 1) + 1
+        try:
+            json.loads(data[start:].decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            cut = start
+    if cut < len(data):
+        print(f"[resume] dropping {len(data) - cut} bytes of a partial record at the end of {path}")
+        with open(path, "r+b") as f:
+            f.truncate(cut)
+
+
 def evaluate_split(
     policy: Any,
     tickets: list[dict],
@@ -90,6 +110,7 @@ def evaluate_split(
     """Idempotent frozen-harness evaluation: skips attempt_ids already present on disk."""
     out_p = Path(out_jsonl)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    _drop_partial_tail(out_p)  # a job killed mid-write may leave half a record; resume must not build on it
     existing = load_jsonl(out_p)
     g_hash = grader_code_hash()
     is_v2 = bool(tickets and tickets[0].get("version") == 2)
