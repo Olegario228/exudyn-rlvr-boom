@@ -53,6 +53,7 @@ def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter
             vllm_enforce_eager=getattr(args, "vllm_enforce_eager", False),
             lora_targets=getattr(args, "lora_targets", "attn"),
             constrained_json=getattr(args, "constrained_json", False),
+            gradient_checkpointing=getattr(args, "grad_ckpt", False),
         )
 
     return HFLoRAPolicy(
@@ -67,6 +68,7 @@ def _build_policy(args: argparse.Namespace, *, attach_lora: bool = True, adapter
         attach_lora=attach_lora,
         local_files_only=not getattr(args, "allow_online", False),
         lora_targets=getattr(args, "lora_targets", "attn"),
+        gradient_checkpointing=getattr(args, "grad_ckpt", False),
     )
 
 
@@ -702,6 +704,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_t2.add_argument("--std-norm", action="store_true", help="divide advantages by the group std (v1 behaviour)")
     p_t2.add_argument("--kl-beta", type=float, default=0.0)
     p_t2.add_argument("--microbatch-size", type=int, default=4)
+    p_t2.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True,
+                      help="gradient checkpointing in the update pass (needed for 7B+ with ~3k-token v2 prompts)")
     p_t2.add_argument("--limit-scale", type=float, default=0.9)
     p_t2.add_argument("--old-logps-source", choices=("recompute", "sampler"), default="sampler")
     p_t2.add_argument("--no-curriculum", action="store_true")

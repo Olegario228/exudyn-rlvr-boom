@@ -99,3 +99,45 @@ def test_cropped_logits_match_full_vocab_projection(tmp_path):
     assert torch.equal(mask_a, mask_b)
     assert torch.allclose(ent_a * mask_a, ent_b * mask_b, atol=1e-5)
     assert sel_a.shape[1] == 6                                   # max completion length, not the full sequence
+
+
+def _count_mlp_forwards(pol):
+    """Count calls of layer 0's MLP `forward` (module hooks are skipped during the checkpoint replay)."""
+    mlp = next(m for n, m in pol.model.named_modules() if n.endswith("layers.0.mlp"))
+    n, fwd = [0], mlp.forward
+
+    def counted(*a, **k):
+        n[0] += 1
+        return fwd(*a, **k)
+
+    mlp.forward = counted
+    return n
+
+
+def test_gradient_checkpointing_recomputes_layers_and_leaves_the_update_unchanged(tmp_path):
+    """Activation memory fix: same loss, entropy and trained adapter; each layer runs twice per gradient pass."""
+    results, calls = [], []
+    for name, ckpt in (("plain", False), ("ckpt", True)):
+        torch.manual_seed(0)                                   # identical LoRA init in both policies
+        pol = _policy(tmp_path / name, gradient_checkpointing=ckpt)
+        comps, adv = _batch(pol)
+        n = _count_mlp_forwards(pol)
+        stats = pol.ppo_update_step(comps, adv, epochs=2, microbatch_size=2, old_logps_source="recompute")
+        assert not pol.model.training                          # update always restores eval mode immediately
+        calls.append(n[0])
+        lora = {k: v.detach().clone() for k, v in pol.model.named_parameters() if v.requires_grad}
+        results.append((stats, lora, pol.score_completions(comps, with_grad=False)[0]))
+    (s0, l0, after0), (s1, l1, after1) = results
+    # 2 microbatches: plain = 2 recompute-old + 2x2 grad forwards; checkpointing re-runs the 4 grad forwards.
+    assert calls == [6, 10]
+    assert s1["loss"] == pytest.approx(s0["loss"], abs=1e-6)
+    assert s1["entropy"] == pytest.approx(s0["entropy"], abs=1e-6)
+    assert s1["ratio_dev_epoch0"] < 1e-5
+    for k in l0:
+        assert torch.allclose(l0[k], l1[k], atol=1e-6), k
+    assert torch.allclose(after0, after1, atol=1e-6)
+
+
+def test_gradient_checkpointing_refuses_nonzero_dropout(tmp_path):
+    with pytest.raises(ValueError, match="dropout"):
+        _policy(tmp_path, gradient_checkpointing=True, lora_dropout=0.1)

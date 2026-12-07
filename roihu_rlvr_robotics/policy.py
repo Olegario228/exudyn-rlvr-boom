@@ -232,6 +232,20 @@ def _extract_completion_ids(
     return list(generated_ids), term
 
 
+def _require_zero_dropout(model: Any, lora_dropout: float) -> None:
+    """Gradient checkpointing needs train mode; refuse it if train mode would switch any dropout on."""
+    import torch
+
+    nonzero = [f"lora_dropout={lora_dropout}"] if float(lora_dropout) > 0.0 else []
+    attn_p = float(getattr(getattr(model, "config", None), "attention_dropout", 0.0) or 0.0)
+    if attn_p > 0.0:
+        nonzero.append(f"config.attention_dropout={attn_p}")
+    nonzero += [f"{n}.p={m.p}" for n, m in model.named_modules() if isinstance(m, torch.nn.Dropout) and m.p > 0.0]
+    if nonzero:
+        raise ValueError("gradient checkpointing runs the model in train mode, which would enable dropout and break "
+                         "sampler/forward log-prob parity: " + ", ".join(nonzero[:5]))
+
+
 def _detect_logits_to_keep_arg(model: Any) -> Optional[str]:
     """Name of the causal-LM forward kwarg that limits lm_head to the last N positions, if supported."""
     import inspect
@@ -266,6 +280,7 @@ class HFLoRAPolicy:
         attach_lora: bool = True,
         local_files_only: bool = True,
         lora_targets: str = "attn",
+        gradient_checkpointing: bool = False,
     ):
         import torch
         from peft import LoraConfig, PeftModel, get_peft_model
@@ -331,6 +346,15 @@ class HFLoRAPolicy:
         else:
             self.model = base_model
             self.has_lora = False
+
+        # Gradient checkpointing keeps only each decoder layer's input during the backward-carrying forward and
+        # recomputes the rest, instead of holding every layer's activations for a ~3k-token prompt (the GH200 OOM
+        # after the logits fix). HF applies it only in train mode, so check after wrapping PeftModel that every
+        # dropout (base + loaded adapter) is zero; then train mode is numerically identical to eval mode.
+        self._grad_ckpt = bool(gradient_checkpointing and attach_lora)
+        if self._grad_ckpt:
+            _require_zero_dropout(self.model, lora_dropout)
+            base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         trainable = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = (
@@ -474,8 +498,9 @@ class HFLoRAPolicy:
         position_ids = attention_mask.cumsum(dim=-1) - 1
         position_ids = position_ids.clamp(min=0)
 
-        # Keep dropout off so forward log-probs match generation distribution exactly.
-        self.model.eval()
+        # Keep dropout off so forward log-probs match generation distribution exactly. With gradient checkpointing,
+        # gradient passes run in train mode (all dropout is verified zero at load, so the numbers are unchanged).
+        self.model.train(bool(with_grad and getattr(self, "_grad_ckpt", False)))
         self.model.config.use_cache = False
 
         # Left padding puts every completion at the right edge, so only the last `keep` positions carry
@@ -633,6 +658,7 @@ class HFLoRAPolicy:
         )
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
+        self.model.eval()
         self.updates += 1
         return {
             "loss": float(total_loss_val),
@@ -705,47 +731,51 @@ class HFLoRAPolicy:
         if sampler_gap is not None:
             stats["sampler_vs_forward_mean_abs_logp_diff"] = sampler_gap
         trainable = [p for p in self.model.parameters() if p.requires_grad]
-        for epoch in range(int(epochs)):
-            self.optimizer.zero_grad(set_to_none=True)
-            loss_val = kl_val = ent_num = clip_num = 0.0
-            ratio_dev = 0.0
-            for start in range(0, n_total, mb):
-                mb_comp = completions[start:start + mb]
-                out = self.score_completions(mb_comp, with_grad=True, temperature=temperature,
-                                             return_tensors=True, return_entropy=True)
-                _, _, _, cur_sel, comp_mask, tok_ent = out
-                old_t = padded_old(mb_comp, old_lists[start:start + mb], comp_mask)
-                kl_k3 = None
-                if kl_beta > 0.0 and self.has_lora:
-                    with torch.no_grad():
-                        _, _, _, ref_sel, _ = self.score_completions(
-                            mb_comp, with_grad=False, disable_adapter=True, temperature=temperature, return_tensors=True)
-                    log_q = (ref_sel.detach() - cur_sel).clamp(-20.0, 20.0)
-                    kl_k3 = torch.exp(log_q) - log_q - 1.0
-                loss, clip_n, dev = ppo_loss_torch(
-                    cur_sel, old_t, adv_all[start:start + mb], comp_mask, eps_low=eps_low, eps_high=eps_high,
-                    token_level=token_level, total_tokens=total_tokens, n_samples=n_total,
-                    kl_k3=kl_k3, kl_beta=kl_beta,
-                )
-                loss.backward()
-                loss_val += float(loss.detach().item())
-                clip_num += clip_n
-                ratio_dev = max(ratio_dev, dev)
-                m = comp_mask.float()
-                ent_num += float((tok_ent * m).sum().item())
-                if kl_k3 is not None:
-                    kl_val += float((kl_k3.detach() * m).sum().item())
-            gn = float(torch.nn.utils.clip_grad_norm_(trainable, self.max_grad_norm).item())
-            self.optimizer.step()
-            self.optimizer.zero_grad(set_to_none=True)
-            self.updates += 1
-            if epoch == 0:
-                stats["ratio_dev_epoch0"] = ratio_dev
-                stats["entropy"] = ent_num / max(total_tokens, 1.0)
-            stats["loss"] = loss_val
-            stats["grad_norm"] = gn if math.isfinite(gn) else 0.0
-            stats["clip_frac"] = clip_num / max(total_tokens, 1.0)
-            stats["mean_kl"] = kl_val / max(total_tokens, 1.0)
+        try:
+            for epoch in range(int(epochs)):
+                self.optimizer.zero_grad(set_to_none=True)
+                loss_val = kl_val = ent_num = clip_num = 0.0
+                ratio_dev = 0.0
+                for start in range(0, n_total, mb):
+                    mb_comp = completions[start:start + mb]
+                    out = self.score_completions(mb_comp, with_grad=True, temperature=temperature,
+                                                 return_tensors=True, return_entropy=True)
+                    _, _, _, cur_sel, comp_mask, tok_ent = out
+                    old_t = padded_old(mb_comp, old_lists[start:start + mb], comp_mask)
+                    kl_k3 = None
+                    if kl_beta > 0.0 and self.has_lora:
+                        with torch.no_grad():
+                            _, _, _, ref_sel, _ = self.score_completions(
+                                mb_comp, with_grad=False, disable_adapter=True, temperature=temperature, return_tensors=True)
+                        log_q = (ref_sel.detach() - cur_sel).clamp(-20.0, 20.0)
+                        kl_k3 = torch.exp(log_q) - log_q - 1.0
+                    loss, clip_n, dev = ppo_loss_torch(
+                        cur_sel, old_t, adv_all[start:start + mb], comp_mask, eps_low=eps_low, eps_high=eps_high,
+                        token_level=token_level, total_tokens=total_tokens, n_samples=n_total,
+                        kl_k3=kl_k3, kl_beta=kl_beta,
+                    )
+                    loss.backward()
+                    loss_val += float(loss.detach().item())
+                    clip_num += clip_n
+                    ratio_dev = max(ratio_dev, dev)
+                    m = comp_mask.float()
+                    ent_num += float((tok_ent * m).sum().item())
+                    if kl_k3 is not None:
+                        kl_val += float((kl_k3.detach() * m).sum().item())
+                    del out, cur_sel, comp_mask, tok_ent, old_t, kl_k3, loss, m
+                gn = float(torch.nn.utils.clip_grad_norm_(trainable, self.max_grad_norm).item())
+                self.optimizer.step()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.updates += 1
+                if epoch == 0:
+                    stats["ratio_dev_epoch0"] = ratio_dev
+                    stats["entropy"] = ent_num / max(total_tokens, 1.0)
+                stats["loss"] = loss_val
+                stats["grad_norm"] = gn if math.isfinite(gn) else 0.0
+                stats["clip_frac"] = clip_num / max(total_tokens, 1.0)
+                stats["mean_kl"] = kl_val / max(total_tokens, 1.0)
+        finally:
+            self.model.eval()
         return stats
 
     def save_adapter(self, out_dir: str | Path) -> None:
@@ -799,6 +829,7 @@ class VLLMLoRAPolicy:
         _trainer_override: Any = None,
         lora_targets: str = "attn",
         constrained_json: bool = False,
+        gradient_checkpointing: bool = False,
     ):
         import os
         import tempfile
@@ -832,6 +863,7 @@ class VLLMLoRAPolicy:
                 attach_lora=True,
                 local_files_only=local_files_only,
                 lora_targets=lora_targets,
+                gradient_checkpointing=gradient_checkpointing,
             )
 
         if _vllm_module is not None:
