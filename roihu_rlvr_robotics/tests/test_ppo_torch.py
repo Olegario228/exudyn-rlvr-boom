@@ -76,3 +76,26 @@ def test_kl_term_is_reported_and_nonnegative(tmp_path):
     pol.ppo_update_step(comps, adv, epochs=1)
     stats = pol.ppo_update_step(comps, adv, epochs=1, kl_beta=0.05)
     assert stats["mean_kl"] >= 0.0
+
+
+def test_cropped_logits_match_full_vocab_projection(tmp_path):
+    """lm_head is applied only to completion positions (OOM fix); results must equal the full projection."""
+    pol = _policy(tmp_path)
+    assert pol._logits_to_keep_arg is not None                 # the memory-saving path is actually active
+    comps = [
+        SampledCompletion(text="a", termination="stop", prompt_ids=[15, 13, 3, 4, 9, 2], completion_ids=[5, 7, 1]),
+        SampledCompletion(text="b", termination="stop", prompt_ids=[15, 13], completion_ids=[8, 9, 10, 11, 12, 1]),
+        SampledCompletion(text="c", termination="length", prompt_ids=[15, 13, 3, 4], completion_ids=[]),
+    ]
+    mean_a, sum_a, per_a, sel_a, mask_a, ent_a = pol.score_completions(
+        comps, with_grad=False, return_tensors=True, return_entropy=True)
+    pol._logits_to_keep_arg = None                               # fall back to projecting every position
+    mean_b, sum_b, per_b, _, mask_b, ent_b = pol.score_completions(
+        comps, with_grad=False, return_tensors=True, return_entropy=True)
+    assert [len(p) for p in per_a] == [3, 6, 0]
+    assert torch.allclose(sum_a, sum_b, atol=1e-5) and torch.allclose(mean_a, mean_b, atol=1e-5)
+    for a, b in zip(per_a, per_b):
+        assert a == pytest.approx(b, abs=1e-5)
+    assert torch.equal(mask_a, mask_b)
+    assert torch.allclose(ent_a * mask_a, ent_b * mask_b, atol=1e-5)
+    assert sel_a.shape[1] == 6                                   # max completion length, not the full sequence

@@ -18,8 +18,8 @@
 #   sbatch --account=project_2022968 roihu_rlvr_robotics/slurm/eval_v2.sbatch
 #
 # Mode B — Evaluate untuned base baselines (3B/7B/14B/32B: sampling, greedy, 3-shot, constrained-json):
-#   RUN_BASELINES=1 \
-#   sbatch --account=project_2022968 roihu_rlvr_robotics/slurm/eval_v2.sbatch
+#   sbatch --account=project_2022968 --export=ALL,RUN_BASELINES=1,MODEL_NAMES=Qwen2.5-Coder-7B-Instruct \
+#     roihu_rlvr_robotics/slurm/eval_v2.sbatch
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
@@ -70,7 +70,14 @@ seed_for_split() {
 }
 
 echo "=== v2 Eval ${SLURM_JOB_ID} | tier=${TIER} | splits=${SPLITS} | draws=${DRAWS} | T=${TEMP} ==="
+echo "    RUN_BASELINES=${RUN_BASELINES} MODEL_NAMES=${MODEL_NAMES:-<all 4>} ADAPTER_PATH=${ADAPTER_PATH:-<none>} MANIFEST_DIR=${MANIFEST_DIR}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+
+if [[ "${RUN_BASELINES}" != "1" && -z "${ADAPTER_PATH:-}" ]]; then
+  echo "ERROR: nothing to evaluate. Set RUN_BASELINES=1 and/or ADAPTER_PATH, e.g. sbatch --export=ALL,RUN_BASELINES=1 ..." >&2
+  exit 2
+fi
+[[ -d "${MANIFEST_DIR}" ]] || { echo "ERROR: manifest dir not found: ${MANIFEST_DIR}" >&2; exit 2; }
 
 if [[ "${RUN_BASELINES}" == "1" ]]; then
   if [[ -n "${MODEL_NAMES:-}" ]]; then
@@ -88,7 +95,7 @@ if [[ "${RUN_BASELINES}" == "1" ]]; then
     sval="$(seed_for_split "${split}")"
     for mname in "${MODELS_ARR[@]}"; do
       mpath="${MODELS_ROOT}/${mname}"
-      [[ -d "${mpath}" ]] || { echo "SKIP: ${mpath} not found"; continue; }
+      [[ -d "${mpath}" ]] || { echo "SKIP: ${mpath} not found" >&2; continue; }
 
       # 1. Standard sampling (T=0.7, 8 draws)
       echo "--- ${mname} [sample T=${TEMP}] on ${split} ---"
@@ -185,4 +192,8 @@ for split in ${SPLITS}; do
   fi
 done
 
+if ! compgen -G "${OUT_DIR}/eval_*.jsonl" > /dev/null; then
+  echo "ERROR: no eval_*.jsonl was written to ${OUT_DIR} (see SKIP lines above)." >&2
+  exit 3
+fi
 echo "=== Eval complete: ${OUT_DIR} ==="

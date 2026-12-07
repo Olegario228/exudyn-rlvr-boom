@@ -232,6 +232,20 @@ def _extract_completion_ids(
     return list(generated_ids), term
 
 
+def _detect_logits_to_keep_arg(model: Any) -> Optional[str]:
+    """Name of the causal-LM forward kwarg that limits lm_head to the last N positions, if supported."""
+    import inspect
+
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return None
+    for name in ("logits_to_keep", "num_logits_to_keep"):
+        if name in params:
+            return name
+    return None
+
+
 class HFLoRAPolicy:
     """Real PyTorch + Transformers + PEFT LoRA policy for CSC Roihu GH200 (and CPU tiny-Qwen tests)."""
 
@@ -325,6 +339,7 @@ class HFLoRAPolicy:
             else None
         )
         self.updates = 0
+        self._logits_to_keep_arg = _detect_logits_to_keep_arg(base_model)
 
     def render_prompt_ids(self, messages: list[dict[str, str]]) -> list[int]:
         if getattr(self.tokenizer, "chat_template", None):
@@ -463,26 +478,33 @@ class HFLoRAPolicy:
         self.model.eval()
         self.model.config.use_cache = False
 
+        # Left padding puts every completion at the right edge, so only the last `keep` positions carry
+        # completion targets. Projecting just those through lm_head avoids [B, prompt_len, vocab] fp32
+        # tensors (several GiB each for 7B with ~2k-token prompts), which caused the GH200 OOM.
+        max_comp = max((len(c.completion_ids) for c in completions), default=0)
+        keep = min(max_len, max(max_comp, 1) + 1)
+        fwd_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+        }
+        if self._logits_to_keep_arg is not None:
+            fwd_kwargs[self._logits_to_keep_arg] = keep
+
         ctx_grad = torch.enable_grad() if with_grad else torch.no_grad()
         with ctx_grad:
             if disable_adapter and self.has_lora:
                 with self.model.disable_adapter():
-                    logits = self.model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                    ).logits
+                    logits = self.model(**fwd_kwargs).logits
             else:
-                logits = self.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                ).logits
+                logits = self.model(**fwd_kwargs).logits
+            logits = logits[:, -keep:, :]  # no-op when the model already honoured logits_to_keep
 
             shift_logits = logits[:, :-1, :].float()
             if temperature != 1.0:
                 shift_logits = shift_logits / float(temperature)
-            shift_targets = input_ids[:, 1:]
+            shift_targets = input_ids[:, max_len - keep + 1:]
+            comp_mask = comp_mask[:, max_len - keep:]
             log_probs_vocab = torch.log_softmax(shift_logits, dim=-1)
             selected = log_probs_vocab.gather(dim=-1, index=shift_targets.unsqueeze(-1)).squeeze(-1)
 
@@ -493,7 +515,9 @@ class HFLoRAPolicy:
             token_entropy = None
             if return_entropy:
                 with torch.no_grad():
-                    token_entropy = -(log_probs_vocab.exp() * log_probs_vocab).sum(dim=-1)
+                    lp = log_probs_vocab.detach()
+                    token_entropy = -(lp.exp() * lp).sum(dim=-1)
+                    del lp
 
         per_seq: list[list[float]] = []
         sel_det = selected.detach().cpu()
